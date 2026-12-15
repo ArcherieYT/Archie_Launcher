@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Archie Launcher</title>
+  <meta name="description" content="Archie Launcher — a sleek, local-first game launcher.">
+  <link rel="icon" type="image/png" href="assets/logo.png">
+  <script>
+    try { document.documentElement.dataset.theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="installer.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <aside class="rail" aria-label="Sidebar">
+      <a class="brand" href="#/home" aria-label="Archie Launcher home">
+        <span class="brand-logo-wrap"><img class="brand-logo" src="assets/logo.png" alt="Archie"></span>
+        <span class="brand-copy">
+          <strong><span class="brand-line">Archie</span><span class="brand-line brand-line-2">Launcher</span></strong>
+        </span>
+      </a>
+
+      <nav class="nav" aria-label="Main navigation">
+        <div class="nav-label">Play</div>
+        <a class="nav-item" data-route="home" href="#/home"><span class="ico" data-icon="home"></span><span>Home</span></a>
+        <a class="nav-item" data-route="store" href="#/store"><span class="ico" data-icon="compass"></span><span>Discover</span></a>
+        <a class="nav-item" data-route="library" href="#/library"><span class="ico" data-icon="grid"></span><span>Library</span><span class="nav-pill" id="navLibraryCount">0</span></a>
+        <a class="nav-item" data-route="downloads" href="#/downloads"><span class="ico" data-icon="download"></span><span>Downloads</span><span class="nav-pill nav-pill-accent" id="navDlCount" hidden>0</span></a>
+        <div class="nav-label nav-label-gap">System</div>
+        <a class="nav-item" data-route="settings" href="#/settings"><span class="ico" data-icon="settings"></span><span>Settings</span></a>
+      </nav>
+
+      <div class="rail-spacer"></div>
+
+      <div class="rail-card">
+        <div class="rail-card-top"><span class="status-dot"></span> Local catalogue</div>
+        <div class="rail-card-num" id="railCatCount">—</div>
+        <div class="rail-card-sub" id="railCatSub">syncing with AnkerGames</div>
+      </div>
+
+      <div class="rail-foot">
+        <span class="status-dot"></span>
+        <span id="railAuthLabel">Local mode</span>
+        <span class="rail-foot-ver" id="railVersion">v0.1.0</span>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="crumbs">
+          <span class="kicker" id="pageKicker">Overview</span>
+          <h1 id="pageTitle">Home</h1>
+        </div>
+        <div class="top-actions">
+          <label class="top-search" for="globalSearch" title="Search games">
+            <span class="ico" data-icon="search"></span>
+            <input id="globalSearch" type="search" placeholder="Search the catalogue…" autocomplete="off" spellcheck="false">
+            <kbd>Ctrl K</kbd>
+          </label>
+          <button class="icon-btn" id="dlQuickBtn" type="button" title="Downloads" aria-label="Open downloads">
+            <span class="ico" data-icon="download"></span>
+            <span class="dot-badge" id="dlQuickBadge" hidden>0</span>
+          </button>
+          <button class="icon-btn" id="themeBtn" type="button" title="Switch theme" aria-label="Switch theme">
+            <span class="ico" data-icon="moon"></span>
+          </button>
+          <button class="avatar-btn" id="userBtn" type="button" title="AnkerGames account" aria-label="Account">
+            <img src="assets/logo.png" alt="Archie">
+          </button>
+        </div>
+      </header>
+      <main id="view" class="view" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <div id="installerRoot" class="installer-root" hidden></div>
+
+  <div id="bootOverlay" class="boot-overlay">
+    <div class="boot-card">
+      <img src="assets/logo.png" alt="Archie" class="boot-logo">
+      <div class="boot-name">Archie Launcher</div>
+      <div class="boot-note">Opening your library…</div>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" aria-live="polite" aria-atomic="true"></div>
+  <div id="modalRoot"></div>
+
+  <script src="boot.js"></script>
+</body>
+</html>

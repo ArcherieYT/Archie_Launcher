@@ -1,0 +1,616 @@
+#![windows_subsystem = "windows"]
+
+mod api;
+mod config;
+mod custom;
+mod download;
+mod extract;
+mod installer;
+mod library;
+mod state;
+
+use config::now_secs;
+use serde_json::{json, Value};
+use state::AppState;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn is_installer_mode() -> bool {
+    if std::env::args().any(|a| a == "--installer") {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+        .map(|s| s.contains("setup") || s.contains("installer"))
+        .unwrap_or(false)
+}
+
+fn library_payload(state: &AppState) -> Value {
+    let found = library::sync_installed(state);
+    let steam_apps = library::steam_apps();
+    let custom_games = custom::load_custom_games();
+    let (settings_snapshot, configured, ready) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.settings.clone(), cfg.library_root_setting(), cfg.library_root_ready())
+    };
+    let playtimes = library::sync_playtime(state, &found, &steam_apps, &custom_games);
+    let mut installed: Vec<Value> = found
+        .iter()
+        .map(|g| {
+            let secs = playtimes.get(&library::anker_key(g.id)).copied();
+            library::installed_json(g, secs)
+        })
+        .collect();
+    let mut steam = if settings_snapshot.get("scanSteam").and_then(Value::as_bool).unwrap_or(true) {
+        library::steam_apps_json(&steam_apps, &playtimes)
+    } else {
+        Vec::new()
+    };
+    custom::apply_overrides(&mut installed, &mut steam);
+    let custom_list = custom::custom_games_json(&custom_games, &playtimes);
+    json!({
+        "anker": installed,
+        "steam": steam,
+        "custom": custom_list,
+        "library_root": configured.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "library_ready": ready.is_some(),
+    })
+}
+
+#[tauri::command]
+fn get_running_games(state: State<'_, AppState>) -> Vec<String> {
+    let found = library::sync_installed(&state);
+    let steam = library::steam_apps();
+    let custom = custom::load_custom_games();
+    library::sync_playtime(&state, &found, &steam, &custom);
+    library::running_keys(&found, &steam, &custom)
+}
+
+#[tauri::command]
+fn stop_game(state: State<'_, AppState>, game_id: Option<u32>, steam_app_id: Option<String>, custom_id: Option<String>) -> Result<(), String> {
+    let pids: Vec<u32> = if let Some(cid) = custom_id.filter(|s| !s.is_empty()) {
+        let games = custom::load_custom_games();
+        let g = games.into_iter().find(|g| g.custom_id == cid).ok_or_else(|| "That custom game couldn't be found.".to_string())?;
+        library::pids_exact(PathBuf::from(&g.executable).as_path())
+    } else {
+        let root = if let Some(appid) = steam_app_id.filter(|s| !s.is_empty()) {
+            library::find_steam_app(&appid)
+                .map(|a| a.root)
+                .ok_or_else(|| "That Steam game couldn't be found.".to_string())?
+        } else {
+            let game_id = game_id.ok_or_else(|| "That game couldn't be identified.".to_string())?;
+            library::sync_installed(&state)
+                .into_iter()
+                .find(|g| g.id == game_id)
+                .map(|g| PathBuf::from(g.root))
+                .ok_or_else(|| "That game isn't installed in the selected games folder.".to_string())?
+        };
+        library::pids_under(&root)
+    };
+    if pids.is_empty() {
+        return Err("That game isn't running right now.".to_string());
+    }
+    let killed = library::kill_pids(&pids);
+    if killed == 0 {
+        return Err("Windows didn't let Archie close the game process.".to_string());
+    }
+    {
+        let mut stopped = state.stopped_pids.lock().unwrap();
+        let now = std::time::Instant::now();
+        for pid in &pids {
+            stopped.push((*pid, now));
+        }
+    }
+    let found = library::sync_installed(&state);
+    let steam = library::steam_apps();
+    let custom = custom::load_custom_games();
+    // Give the processes a moment to exit, then record the session's played time.
+    std::thread::sleep(Duration::from_millis(350));
+    library::sync_playtime(&state, &found, &steam, &custom);
+    Ok(())
+}
+
+#[tauri::command]
+fn uninstall_game(state: State<'_, AppState>, game_id: Option<u32>, steam_app_id: Option<String>, custom_id: Option<String>) -> Result<String, String> {
+    if let Some(cid) = custom_id.filter(|s| !s.is_empty()) {
+        if let Some(g) = custom::load_custom_games().into_iter().find(|g| g.custom_id == cid) {
+            if !library::pids_exact(PathBuf::from(&g.executable).as_path()).is_empty() {
+                return Err("Close the game before removing it from your library.".to_string());
+            }
+        }
+        let title = custom::remove_custom(&cid)?;
+        return Ok(format!("Removed {title} from your library"));
+    }
+    if let Some(appid) = steam_app_id.filter(|s| !s.is_empty()) {
+        library::open_steam_uninstall(&appid)?;
+        return Ok("Steam's uninstall dialog was opened".to_string());
+    }
+    let game_id = game_id.ok_or_else(|| "That game couldn't be identified.".to_string())?;
+    let title = library::uninstall_anker(&state, game_id)?;
+    Ok(format!("Uninstalled {title}"))
+}
+
+#[tauri::command]
+fn get_bootstrap(state: State<'_, AppState>) -> Value {
+    let cfg = state.config.lock().unwrap().clone();
+    let session = state.session.lock().unwrap().clone();
+    let lib = library_payload(&state);
+    json!({
+        "mode": if is_installer_mode() { "installer" } else { "launcher" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "settings": cfg.settings.clone(),
+        "installed": lib.get("anker").cloned().unwrap_or_else(|| json!([])),
+        "steam": lib.get("steam").cloned().unwrap_or_else(|| json!([])),
+        "custom": lib.get("custom").cloned().unwrap_or_else(|| json!([])),
+        "library_root": lib.get("library_root").cloned().unwrap_or_else(|| json!("")),
+        "library_ready": lib.get("library_ready").cloned().unwrap_or(json!(false)),
+        "signed_in": session.is_some(),
+        "device_name": session.as_ref().map(|s| s.device_name.clone()).unwrap_or_default(),
+        "expires_at": session.as_ref().map(|s| s.expires_at.clone()).unwrap_or_default(),
+    })
+}
+
+#[tauri::command]
+fn get_catalogue() -> Value {
+    api::load_cached_catalogue().unwrap_or(Value::Null)
+}
+
+#[tauri::command]
+async fn sync_catalogue(state: State<'_, AppState>) -> Result<Value, String> {
+    api::sync_catalogue(&state).await
+}
+
+#[tauri::command]
+async fn get_game_detail(state: State<'_, AppState>, id: u32) -> Result<Value, String> {
+    api::get_game_detail(&state, id).await
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, AppState>, settings: Value) -> Result<(), String> {
+    let mut cfg = state.config.lock().unwrap();
+    cfg.set_settings(settings);
+    cfg.save()
+}
+
+#[tauri::command]
+fn get_library(state: State<'_, AppState>) -> Value {
+    library_payload(&state)
+}
+
+#[tauri::command]
+async fn start_pairing(state: State<'_, AppState>) -> Result<Value, String> {
+    let mut v = api::start_pairing(&state).await?;
+    let url = v.get("verification_uri_complete").and_then(Value::as_str).unwrap_or_default().to_string();
+    let opened = if !url.is_empty() && api::open_browser(&url).is_ok() { true } else { false };
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("opened_browser".to_string(), Value::Bool(opened));
+    }
+    Ok(v)
+}
+
+#[tauri::command]
+async fn poll_pairing(state: State<'_, AppState>) -> Result<Value, String> {
+    api::poll_pairing(&state).await
+}
+
+#[tauri::command]
+fn sign_out(state: State<'_, AppState>) -> Value {
+    *state.session.lock().unwrap() = None;
+    api::Session::clear();
+    json!({ "signed_in": false })
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    api::open_browser(&url)
+}
+
+#[tauri::command]
+async fn pick_folder(default_path: Option<String>) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("Choose your games folder");
+        if let Some(p) = default_path {
+            let pb = PathBuf::from(p);
+            if pb.is_dir() {
+                dialog = dialog.set_directory(pb);
+            }
+        }
+        dialog.pick_folder().map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn launch_error_message(err: &std::io::Error) -> String {
+    match err.raw_os_error() {
+        Some(2) | Some(3) => "The game executable wasn't found. It may have been moved or deleted.".to_string(),
+        Some(126) => "A required DLL is missing, so the game couldn't start. Try installing the Visual C++ and DirectX runtimes in Settings.".to_string(),
+        Some(193) => "The game executable isn't valid for this PC (wrong architecture).".to_string(),
+        Some(740) => "This game requires administrator rights to start.".to_string(),
+        Some(5) => "Windows denied access to the game executable.".to_string(),
+        _ => format!("Couldn't start the game: {err}"),
+    }
+}
+
+fn launch_steam_app(appid: &str) -> Result<(), String> {
+    if appid.is_empty() || !appid.chars().all(|c| c.is_ascii_digit()) {
+        return Err("That Steam game has an invalid app id.".to_string());
+    }
+    let exe = library::steam_exe_path()
+        .ok_or_else(|| "Steam isn't installed or couldn't be found, so this game can't be launched.".to_string())?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(["-applaunch", appid]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn().map_err(|e| format!("Couldn't ask Steam to launch the game: {e}"))?;
+    Ok(())
+}
+
+fn consume_stopped(state: &AppState, pid: u32) -> bool {
+    let mut list = state.stopped_pids.lock().unwrap();
+    list.retain(|(_, t)| t.elapsed() < Duration::from_secs(10));
+    if let Some(idx) = list.iter().position(|(p, _)| *p == pid) {
+        list.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
+fn launch_custom_game_inner(app: &AppHandle, state: &AppState, custom_id: &str) -> Result<(), String> {
+    let mut games = custom::load_custom_games();
+    let idx = games.iter().position(|g| g.custom_id == custom_id).ok_or_else(|| "That custom game couldn't be found.".to_string())?;
+    let game = games[idx].clone();
+    let exe = PathBuf::from(&game.executable);
+    if !exe.is_file() {
+        return Err(format!("The game executable is missing ({}). Open its settings and choose the executable again.", game.executable));
+    }
+    let cwd = if !game.working_dir.trim().is_empty() && PathBuf::from(&game.working_dir).is_dir() {
+        PathBuf::from(&game.working_dir)
+    } else {
+        exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+    };
+    let args = custom::split_args(&game.args);
+    let ext = exe.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut cmd = if ext == "bat" || ext == "cmd" {
+        let mut c = Command::new("cmd.exe");
+        c.arg("/C").arg(&exe).args(&args);
+        c
+    } else {
+        let mut c = Command::new(&exe);
+        c.args(&args);
+        c
+    };
+    let mut child = cmd
+        .current_dir(&cwd)
+        .spawn()
+        .map_err(|e| launch_error_message(&e))?;
+    games[idx].last_played_at = Some(now_secs());
+    let _ = custom::save_custom_games(&games);
+    let title = game.title.clone();
+    let app_c = app.clone();
+    let state_c = state.clone();
+    std::thread::spawn(move || {
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(300));
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() && !consume_stopped(&state_c, pid) {
+                        let code = status.code().map(|c| format!("0x{:08X}", c as u32)).unwrap_or_else(|| "unknown".to_string());
+                        let msg = format!("{title} closed immediately (exit code {code}).");
+                        let _ = app_c.emit("launch://failed", json!({ "title": title, "message": msg }));
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if start.elapsed() > Duration::from_secs(6) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(())
+}
+
+fn play_game_inner(app: &AppHandle, state: &AppState, game_id: Option<u32>, steam_app_id: Option<String>, custom_id: Option<String>) -> Result<(), String> {
+    if let Some(cid) = custom_id.filter(|s| !s.is_empty()) {
+        return launch_custom_game_inner(app, state, &cid);
+    }
+    if let Some(appid) = steam_app_id.filter(|s| !s.is_empty()) {
+        return launch_steam_app(&appid);
+    }
+    let game_id = game_id.ok_or_else(|| "That game couldn't be identified.".to_string())?;
+    // Only launch Anker games that actually live in the currently pointed games folder.
+    if state.config.lock().unwrap().library_root_ready().is_none() {
+        return Err("Choose your games folder before playing AnkerGames titles.".to_string());
+    }
+    let entry = library::sync_installed(state).into_iter().find(|g| g.id == game_id);
+    let entry = entry.ok_or_else(|| "That game isn't installed in the selected games folder.".to_string())?;
+    let root = PathBuf::from(&entry.root);
+    let exe = root.join(&entry.executable);
+    if !exe.is_file() {
+        return Err(format!("The game executable is missing ({}). Reinstall the game to fix it.", entry.executable));
+    }
+    let cwd = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| root.clone());
+    let mut child = Command::new(&exe)
+        .current_dir(&cwd)
+        .spawn()
+        .map_err(|e| launch_error_message(&e))?;
+    {
+        let played_at = now_secs();
+        let mut updated = entry.clone();
+        updated.last_played_at = Some(played_at);
+        let _ = library::write_manifest(PathBuf::from(&updated.root).as_path(), &updated);
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(g) = cfg.installed.iter_mut().find(|g| g.id == game_id) {
+            g.last_played_at = Some(played_at);
+        }
+        let _ = cfg.save();
+    }
+    let title = entry.title.clone();
+    let app_c = app.clone();
+    let state_c = state.clone();
+    std::thread::spawn(move || {
+        let pid = child.id();
+        std::thread::sleep(Duration::from_millis(300));
+        let start = std::time::Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() && !consume_stopped(&state_c, pid) {
+                        let code = status.code().map(|c| format!("0x{:08X}", c as u32)).unwrap_or_else(|| "unknown".to_string());
+                        let msg = format!("{title} closed immediately (exit code {code}). A required runtime or file may be missing — try installing the dependencies.");
+                        let _ = app_c.emit("launch://failed", json!({ "game_id": game_id, "title": title, "message": msg }));
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if start.elapsed() > Duration::from_secs(6) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn play_game(app: AppHandle, state: State<'_, AppState>, game_id: Option<u32>, steam_app_id: Option<String>, custom_id: Option<String>) -> Result<(), String> {
+    play_game_inner(&app, &state, game_id, steam_app_id, custom_id)
+}
+
+#[tauri::command]
+fn open_folder(state: State<'_, AppState>, game_id: Option<u32>, steam_app_id: Option<String>, custom_id: Option<String>) -> Result<(), String> {
+    let root_path: PathBuf = if let Some(cid) = custom_id.filter(|s| !s.is_empty()) {
+        let games = custom::load_custom_games();
+        let g = games.into_iter().find(|g| g.custom_id == cid).ok_or_else(|| "That custom game couldn't be found.".to_string())?;
+        PathBuf::from(&g.executable).parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    } else if let Some(appid) = steam_app_id.filter(|s| !s.is_empty()) {
+        library::find_steam_app(&appid)
+            .map(|a| a.root)
+            .ok_or_else(|| "That Steam game folder couldn't be found.".to_string())?
+    } else {
+        if state.config.lock().unwrap().library_root_ready().is_none() {
+            return Err("Choose your games folder first.".to_string());
+        }
+        let game_id = game_id.ok_or_else(|| "That game couldn't be identified.".to_string())?;
+        library::sync_installed(&state)
+            .into_iter()
+            .find(|g| g.id == game_id)
+            .map(|g| PathBuf::from(g.root))
+            .ok_or_else(|| "That game isn't installed in the selected games folder.".to_string())?
+    };
+    if !root_path.is_dir() {
+        return Err("The game folder is missing. It may have been moved or deleted.".to_string());
+    }
+    Command::new("explorer.exe").arg(&root_path).spawn().map_err(|e| format!("Could not open the folder: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn start_download(app: AppHandle, state: State<'_, AppState>, game_id: u32) -> Result<String, String> {
+    download::spawn_download(app, state.inner().clone(), game_id)
+}
+
+#[tauri::command]
+fn set_download_paused(state: State<'_, AppState>, job_id: String, paused: bool) -> Result<(), String> {
+    download::set_paused(&state, &job_id, paused)
+}
+
+#[tauri::command]
+fn cancel_download(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    download::cancel(&state, &job_id)
+}
+
+#[tauri::command]
+async fn pick_executable() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Choose a game executable")
+            .add_filter("Programs", &["exe", "bat", "cmd"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+async fn pick_image() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Choose a background image")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+            .pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
+fn derive_custom_game_info(executable: String) -> Value {
+    custom::derive_info(&executable)
+}
+
+#[tauri::command]
+fn save_game_settings(payload: Value) -> Result<Value, String> {
+    custom::save_game_settings(&payload)
+}
+
+#[tauri::command]
+async fn installer_dependencies(state: State<'_, AppState>) -> Result<Value, String> {
+    Ok(installer::list_dependencies(&state).await)
+}
+
+#[tauri::command]
+async fn installer_install(app: AppHandle, state: State<'_, AppState>, install_dependencies: bool) -> Result<Value, String> {
+    installer::install(&app, &state, install_dependencies).await
+}
+
+#[tauri::command]
+fn installer_finish(app: AppHandle) -> Result<(), String> {
+    installer::finish(&app)
+}
+
+#[tauri::command]
+fn installer_cancel(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn patch_launcher(app: AppHandle) -> Result<(), String> {
+    installer::patch(&app)
+}
+
+#[tauri::command]
+fn uninstall_launcher(app: AppHandle, remove_data: Option<bool>) -> Result<(), String> {
+    installer::uninstall(&app, remove_data.unwrap_or(false))
+}
+
+#[tauri::command]
+fn get_app_mode() -> String {
+    if is_installer_mode() { "installer".to_string() } else { "launcher".to_string() }
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--silent") {
+        std::process::exit(installer::silent_install());
+    }
+    let state = AppState::new();
+    tauri::Builder::default()
+        .manage(state)
+        .setup(|app| {
+            if is_installer_mode() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_title("Archie Launcher Setup");
+                    let _ = win.set_min_size(Some(tauri::LogicalSize::new(900.0, 700.0)));
+                    let _ = win.set_size(tauri::LogicalSize::new(940.0, 760.0));
+                    let _ = win.set_resizable(false);
+                    let _ = win.center();
+                }
+            } else {
+                // Normal launcher: closing the window only hides it to the system tray so
+                // downloads and running-playtime tracking keep going.
+                let show_item = MenuItem::with_id(app, "show", "Open Archie Launcher", true, None::<&str>)?;
+                let quit_item = MenuItem::with_id(app, "quit", "Quit Archie Launcher", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+                let icon = app.default_window_icon().cloned();
+                let mut tray_builder = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .tooltip("Archie Launcher")
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                            let app = tray.app_handle();
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    });
+                if let Some(ic) = icon {
+                    tray_builder = tray_builder.icon(ic);
+                }
+                let _tray = tray_builder.build(app)?;
+
+                if let Some(win) = app.get_webview_window("main") {
+                    let win_c = win.clone();
+                    win.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            api.prevent_close();
+                            let _ = win_c.hide();
+                        }
+                    });
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap,
+            get_catalogue,
+            sync_catalogue,
+            get_game_detail,
+            save_settings,
+            get_library,
+            start_pairing,
+            poll_pairing,
+            sign_out,
+            open_external,
+            pick_folder,
+            play_game,
+            stop_game,
+            open_folder,
+            uninstall_game,
+            get_running_games,
+            start_download,
+            set_download_paused,
+            cancel_download,
+            pick_executable,
+            pick_image,
+            derive_custom_game_info,
+            save_game_settings,
+            installer_dependencies,
+            installer_install,
+            installer_finish,
+            installer_cancel,
+            patch_launcher,
+            uninstall_launcher,
+            get_app_mode
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Archie Launcher");
+}
