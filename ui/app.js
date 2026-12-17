@@ -154,7 +154,7 @@
     pendingUninstall: null,
     syncing: false,
     updateProgressHandler: null,
-    version: '0.2.5'
+    version: '0.2.6'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -220,12 +220,38 @@
     }
     rebuildInstalled();
   }
+  let lastLibrarySig = null;
+  let librarySyncing = false;
+  const librarySignature = payload => JSON.stringify([
+    (payload.anker || []).map(e => [e.id, e.installed_at]),
+    (payload.steam || []).map(e => [e.steam_app_id, e.installed_at]),
+    (payload.custom || []).map(e => e.custom_id)
+  ]);
   async function refreshLibrary() {
     try {
       const payload = await invoke('get_library');
+      lastLibrarySig = librarySignature(payload);
       loadLibraryPayload(payload);
       updateChrome();
     } catch (e) { /* keep current list */ }
+  }
+  async function syncLibraryIfChanged() {
+    if (librarySyncing) return;
+    librarySyncing = true;
+    try {
+      const payload = await invoke('get_library');
+      const sig = librarySignature(payload);
+      if (sig === lastLibrarySig) return;
+      const ae = document.activeElement;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) return;
+      lastLibrarySig = sig;
+      loadLibraryPayload(payload);
+      updateChrome();
+      render();
+      toast('Library synced with Steam and your games folder', 'refresh', 3200);
+    } catch (e) { /* ignore poll errors */ } finally {
+      librarySyncing = false;
+    }
   }
   function setCatalogueData(payload) {
     DATA = payload && typeof payload === 'object' ? payload : { meta: { total: 0, synced_at: null }, home: {}, games: [] };
@@ -923,8 +949,10 @@
         render();
       }
     } catch (e) { /* ignore poll errors */ }
+    if (++libraryPollTick % 3 === 0) syncLibraryIfChanged();
   }
   let runningTimer = null;
+  let libraryPollTick = 0;
   function startRunningPoll() {
     if (runningTimer) clearInterval(runningTimer);
     refreshRunning();
@@ -1616,7 +1644,7 @@
             <div class="settings-head"><span class="settings-icon">${svg('info')}</span><h3 class="settings-title">About</h3></div>
             <div class="about-line"><span>Catalogue</span><b>${fmtNum((DATA.meta && DATA.meta.total) || GAMES.length || 0)} games</b></div>
             <div class="about-line"><span>Data synced</span><b>${esc(syncedLabel)}</b></div>
-            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.5')}</b></div>
+            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.6')}</b></div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:13px 0 6px">
               <button class="btn sm" type="button" data-action="refresh-catalog">${svg('refresh')} Refresh catalogue</button>
               <button class="btn sm danger" type="button" data-action="reset-demo">${svg('trash')} Reset preferences</button>
@@ -1945,7 +1973,7 @@
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.2.5';
+    state.version = bootInfo.version || '0.2.6';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({
@@ -1970,6 +1998,7 @@
       await initialSync();
     }
     startRunningPoll();
+    window.addEventListener('focus', () => { syncLibraryIfChanged(); });
     try { await invoke('boot_finished'); } catch (e) {}
     autoDailyRescan();
     maybeShowFirstRunNotice();
