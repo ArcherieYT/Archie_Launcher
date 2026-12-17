@@ -83,10 +83,11 @@
   }
 
   function depRowHtml(d, mode = 'list') {
-    const status = d.installed ? 'Already installed' : 'Will install';
+    const required = !!d.required || d.id === 'sevenzip';
+    const status = d.installed ? 'Already installed' : (required ? 'Required' : 'Will install');
     const rowCls = d.installed ? 'ok' : '';
     const statusCls = d.installed ? 'ok' : '';
-    return `<div class="inst-dep-row ${rowCls}" data-dep-id="${esc(d.id)}" data-dep-name="${esc(d.name)}">
+    return `<div class="inst-dep-row ${rowCls}" data-dep-id="${esc(d.id)}" data-dep-name="${esc(d.name)}" data-required="${required}">
       <span class="inst-dep-dot"></span>
       <div class="inst-dep-info"><strong>${esc(d.name)}</strong><small>${esc(d.detail || '')}</small></div>
       <span class="inst-dep-size" data-role="size">${fmtBytes(d.size_bytes)}</span>
@@ -94,8 +95,42 @@
     </div>`;
   }
 
+  function depTotalHtml(checked) {
+    const deps = info.dependencies || [];
+    if (checked) {
+      return {
+        label: 'Total dependency storage',
+        value: fmtBytes(info.total_bytes || 0),
+        sub: info.missing_bytes
+          ? fmtBytes(info.missing_bytes) + ' to download · ' + fmtBytes(Math.max(0, (info.total_bytes || 0) - (info.missing_bytes || 0))) + ' already installed'
+          : 'Everything already installed on this PC'
+      };
+    }
+    const req = deps.find(d => d.required || d.id === 'sevenzip');
+    const missing = req && !req.installed ? req.size_bytes : 0;
+    return {
+      label: '7-Zip only — other runtimes skipped',
+      value: missing ? fmtBytes(missing) : 'Already installed',
+      sub: missing ? '7-Zip is required to extract game archives — one administrator prompt' : '7-Zip is already installed on this PC'
+    };
+  }
+
+  function renderExistingPrompt() {
+    setStep(1, `<div class="inst-page">
+      <span class="inst-kicker">Existing install found</span>
+      <h1>Want to remove the old Archie Launcher?</h1>
+      <p class="inst-lead">Archie Launcher is already installed at <b>${esc((info && info.install_dir) || '')}</b>. Removing the old copy deletes its launcher files and shortcuts so this version installs cleanly. Your settings, games folder, custom games, playtime and game files are kept.</p>
+      <div class="inst-error" id="instError" hidden></div>
+      <div class="inst-actions">
+        <button class="btn inst-cancel" type="button" data-action="keep-old">No, close setup</button>
+        <button class="btn primary lg" type="button" data-action="remove-old" id="removeOldBtn">${icon('checkCircle')} Yes, remove old</button>
+      </div>
+    </div>`);
+  }
+
   function renderWelcome() {
     const deps = info.dependencies || [];
+    const totals = depTotalHtml(installDeps);
     const main = `<div class="inst-page">
       <span class="inst-kicker">Welcome</span>
       <h1>Install Archie Launcher</h1>
@@ -106,14 +141,14 @@
       <label class="inst-dep-toggle">
         <input type="checkbox" id="depCheck" ${installDeps ? 'checked' : ''}>
         <span class="inst-checkbox">${icon('check')}</span>
-        <span class="inst-dep-copy"><strong>Install all dependencies</strong><small>Everything games commonly need to run — installed once for your whole library. Requires one Windows administrator prompt.</small></span>
+        <span class="inst-dep-copy"><strong>Install all dependencies</strong><small>Everything games commonly need to run. 7-Zip is always installed because every game archive needs it to extract — missing runtimes need a Windows administrator prompt.</small></span>
       </label>
 
       <div class="inst-deps${installDeps ? '' : ' dim'}" id="depList">${deps.map(d => depRowHtml(d)).join('')}</div>
 
       <div class="inst-total">
-        <span id="depTotalLabel">${installDeps ? 'Total dependency storage' : 'Dependency installation skipped'}</span>
-        <span><b id="depTotalValue">${fmtBytes(info.total_bytes || 0)}</b><small>${info.missing_bytes ? fmtBytes(info.missing_bytes) + ' to download · ' + fmtBytes(Math.max(0, (info.total_bytes || 0) - (info.missing_bytes || 0))) + ' already installed' : 'Everything already installed on this PC'}</small></span>
+        <span id="depTotalLabel">${esc(totals.label)}</span>
+        <span><b id="depTotalValue">${esc(totals.value)}</b><small id="depTotalSub">${esc(totals.sub)}</small></span>
       </div>
 
       <div class="inst-error" id="instError" hidden></div>
@@ -126,7 +161,7 @@
   }
 
   function renderProgressShell() {
-    const deps = installDeps ? (info.dependencies || []).filter(d => !d.installed) : [];
+    const deps = (info.dependencies || []).filter(d => !d.installed && (installDeps || d.required || d.id === 'sevenzip'));
     const logHtml = deps.length ? `<div class="inst-log" id="instLog">${deps.map(d => `<div class="inst-dep-row" data-dep-id="${esc(d.id)}">
         <span class="inst-dep-dot"></span>
         <div class="inst-dep-info"><strong>${esc(d.name)}</strong><small data-role="detail">Waiting…</small></div>
@@ -170,14 +205,30 @@
           if (statusEl) statusEl.textContent = `Downloading ${pctDep}%`;
           if (detailEl) detailEl.textContent = total > 0 ? `${fmtBytes(done)} of ${fmtBytes(total)}` : 'Downloading…';
         } else if (p.phase === 'dependency_install') {
-          row.classList.remove('downloading');
+          row.classList.remove('downloading', 'ok', 'fail');
           row.classList.add('downloading');
           if (statusEl) statusEl.textContent = 'Installing…';
-          if (detailEl) detailEl.textContent = 'Running installer';
-        } else if (p.phase === 'dependencies_done') {
-          if (statusEl && /Installing|Downloading|Queued/.test(statusEl.textContent)) statusEl.textContent = 'Done';
+          if (detailEl) detailEl.textContent = 'Approve the Windows prompt';
+        } else if (p.phase === 'dependency_done') {
+          row.classList.remove('downloading', 'fail');
+          row.classList.add('ok');
+          if (statusEl) statusEl.textContent = 'Installed';
+          if (detailEl) detailEl.textContent = 'Done';
+        } else if (p.phase === 'dependency_failed') {
+          row.classList.remove('downloading', 'ok');
+          row.classList.add('fail');
+          if (statusEl) statusEl.textContent = 'Failed';
+          if (detailEl) detailEl.textContent = p.message || 'Installer failed';
         }
       }
+    }
+    if (p.phase === 'dependencies_done') {
+      root.querySelectorAll('.inst-dep-row.downloading').forEach(row => {
+        row.classList.remove('downloading');
+        row.classList.add('ok');
+        const statusEl = row.querySelector('[data-role="status"]');
+        if (statusEl && /Installing|Downloading|Queued/.test(statusEl.textContent)) statusEl.textContent = 'Done';
+      });
     }
   }
 
@@ -232,9 +283,24 @@
     renderLoading();
     try {
       info = await invoke('installer_dependencies');
-      renderWelcome();
+      if (info.existing_install) renderExistingPrompt();
+      else renderWelcome();
     } catch (err) {
       renderError(errMsg(err));
+    }
+  }
+
+  async function removeOldInstall() {
+    const btn = document.getElementById('removeOldBtn');
+    if (btn) { btn.disabled = true; btn.innerHTML = `<span class="inst-spinner"></span> Removing old files…`; }
+    showError('instError', '');
+    try {
+      await invoke('installer_remove_old');
+      info.existing_install = false;
+      renderWelcome();
+    } catch (err) {
+      if (btn) { btn.disabled = false; btn.innerHTML = `${icon('checkCircle')} Yes, remove old`; }
+      showError('instError', errMsg(err));
     }
   }
 
@@ -281,6 +347,8 @@
     if (!el) return;
     const action = el.dataset.action;
     if (action === 'cancel') { invoke('installer_cancel').catch(() => {}); return; }
+    if (action === 'keep-old') { invoke('installer_cancel').catch(() => {}); return; }
+    if (action === 'remove-old') { removeOldInstall(); return; }
     if (action === 'retry-load') { loadDependencies(); return; }
     if (action === 'install') { beginInstall(); return; }
     if (action === 'finish') { finishInstall(); return; }
@@ -292,8 +360,13 @@
       installDeps = e.target.checked;
       const list = document.getElementById('depList');
       if (list) list.classList.toggle('dim', !installDeps);
+      const totals = depTotalHtml(installDeps);
       const label = document.getElementById('depTotalLabel');
-      if (label) label.textContent = installDeps ? 'Total dependency storage' : 'Dependency installation skipped';
+      const value = document.getElementById('depTotalValue');
+      const sub = document.getElementById('depTotalSub');
+      if (label) label.textContent = totals.label;
+      if (value) value.textContent = totals.value;
+      if (sub) sub.textContent = totals.sub;
     }
   });
   if (T && T.event && T.event.listen) {

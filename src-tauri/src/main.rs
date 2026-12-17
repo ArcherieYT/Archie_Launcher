@@ -8,6 +8,8 @@ mod extract;
 mod installer;
 mod library;
 mod state;
+mod updater;
+mod winutil;
 
 use config::now_secs;
 use serde_json::{json, Value};
@@ -295,7 +297,7 @@ fn launch_custom_game_inner(app: &AppHandle, state: &AppState, custom_id: &str) 
     let mut child = cmd
         .current_dir(&cwd)
         .spawn()
-        .map_err(|e| launch_error_message(&e))?;
+        .map_err(|e| format!("Couldn't launch {}: {}", game.title, launch_error_message(&e)))?;
     games[idx].last_played_at = Some(now_secs());
     let _ = custom::save_custom_games(&games);
     let title = game.title.clone();
@@ -310,7 +312,7 @@ fn launch_custom_game_inner(app: &AppHandle, state: &AppState, custom_id: &str) 
                 Ok(Some(status)) => {
                     if !status.success() && !consume_stopped(&state_c, pid) {
                         let code = status.code().map(|c| format!("0x{:08X}", c as u32)).unwrap_or_else(|| "unknown".to_string());
-                        let msg = format!("{title} closed immediately (exit code {code}).");
+                        let msg = format!("{title} closed immediately (exit code {code}). Check that the game files and required runtimes are installed.");
                         let _ = app_c.emit("launch://failed", json!({ "title": title, "message": msg }));
                     }
                     break;
@@ -345,13 +347,13 @@ fn play_game_inner(app: &AppHandle, state: &AppState, game_id: Option<u32>, stea
     let root = PathBuf::from(&entry.root);
     let exe = root.join(&entry.executable);
     if !exe.is_file() {
-        return Err(format!("The game executable is missing ({}). Reinstall the game to fix it.", entry.executable));
+        return Err(format!("{} can't start because its executable is missing ({}). Reinstall the game to fix it.", entry.title, entry.executable));
     }
     let cwd = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| root.clone());
     let mut child = Command::new(&exe)
         .current_dir(&cwd)
         .spawn()
-        .map_err(|e| launch_error_message(&e))?;
+        .map_err(|e| format!("Couldn't launch {}: {}", entry.title, launch_error_message(&e)))?;
     {
         let played_at = now_secs();
         let mut updated = entry.clone();
@@ -422,12 +424,20 @@ fn open_folder(state: State<'_, AppState>, game_id: Option<u32>, steam_app_id: O
     if !root_path.is_dir() {
         return Err("The game folder is missing. It may have been moved or deleted.".to_string());
     }
-    Command::new("explorer.exe").arg(&root_path).spawn().map_err(|e| format!("Could not open the folder: {e}"))?;
+    winutil::open_folder(&root_path).map_err(|e| format!("Could not open the folder: {e}"))?;
     Ok(())
 }
 
 #[tauri::command]
-fn start_download(app: AppHandle, state: State<'_, AppState>, game_id: u32) -> Result<String, String> {
+async fn start_download(app: AppHandle, state: State<'_, AppState>, game_id: u32) -> Result<String, String> {
+    if !extract::is_seven_zip_installed() {
+        let title = api::get_game_detail(&state, game_id)
+            .await
+            .ok()
+            .and_then(|d| d.get("title").and_then(Value::as_str).map(String::from))
+            .unwrap_or_else(|| "this game".to_string());
+        return Err(format!("7-Zip is needed to install {title}. Install 7-Zip (7-zip.org), then try again."));
+    }
     download::spawn_download(app, state.inner().clone(), game_id)
 }
 
@@ -500,8 +510,28 @@ fn installer_cancel(app: AppHandle) {
 }
 
 #[tauri::command]
-fn patch_launcher(app: AppHandle) -> Result<(), String> {
-    installer::patch(&app)
+fn installer_remove_old() -> Result<String, String> {
+    installer::remove_old_install()
+}
+
+#[tauri::command]
+async fn patch_launcher(state: State<'_, AppState>) -> Result<Value, String> {
+    updater::check_patch(&state.http).await
+}
+
+#[tauri::command]
+async fn check_update(state: State<'_, AppState>) -> Result<Value, String> {
+    updater::check_update(&state.http).await
+}
+
+#[tauri::command]
+async fn download_update(app: AppHandle, state: State<'_, AppState>, tag: String) -> Result<Value, String> {
+    updater::download_update(&app, &state, tag).await
+}
+
+#[tauri::command]
+fn apply_update(app: AppHandle, setup_path: String) -> Result<(), String> {
+    updater::apply_update(&app, setup_path)
 }
 
 #[tauri::command]
@@ -514,10 +544,38 @@ fn get_app_mode() -> String {
     if is_installer_mode() { "installer".to_string() } else { "launcher".to_string() }
 }
 
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+}
+
 fn main() {
-    if std::env::args().any(|a| a == "--silent") {
-        std::process::exit(installer::silent_install());
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--silent") {
+        let wait_pid = arg_value(&args, "--wait-pid").and_then(|s| s.parse::<u32>().ok());
+        let restart = args.iter().any(|a| a == "--restart");
+        std::process::exit(installer::silent_install(wait_pid, restart));
     }
+    if args.iter().any(|a| a == "--uninstall-helper") {
+        let parent_pid = arg_value(&args, "--uninstall-helper").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let remove_data = args.iter().any(|a| a == "--remove-data");
+        installer::uninstall_helper(parent_pid, remove_data);
+        std::process::exit(0);
+    }
+    installer::cleanup_temp_helpers();
+    winutil::configure_low_memory_webview();
+
+    // One launcher per user: re-launching just restores the existing window.
+    let _instance_lock = if !is_installer_mode() {
+        let (first, handle) = winutil::single_instance_lock("Local\\ArchieLauncherSingleInstance");
+        if !first {
+            winutil::focus_window("Archie Launcher");
+            std::process::exit(0);
+        }
+        handle
+    } else {
+        std::ptr::null_mut()
+    };
+
     let state = AppState::new();
     tauri::Builder::default()
         .manage(state)
@@ -607,7 +665,11 @@ fn main() {
             installer_install,
             installer_finish,
             installer_cancel,
+            installer_remove_old,
             patch_launcher,
+            check_update,
+            download_update,
+            apply_update,
             uninstall_launcher,
             get_app_mode
         ])

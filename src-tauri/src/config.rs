@@ -8,11 +8,15 @@ pub fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-pub fn app_data_dir() -> PathBuf {
+pub fn app_data_dir_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("ArchieLauncher");
+    base.join("ArchieLauncher")
+}
+
+pub fn app_data_dir() -> PathBuf {
+    let dir = app_data_dir_path();
     let _ = fs::create_dir_all(&dir);
     dir
 }

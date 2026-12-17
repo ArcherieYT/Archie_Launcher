@@ -8,31 +8,35 @@ A sleek, local-first PC game launcher built with **Rust + Tauri 2** and a clean-
   - Fetches the live catalogue, home shelves and game details from `ankergames.net`.
   - Native device-code sign-in pairing (opens `ankergames.net/link-device` in your browser; no password is entered in the app).
   - Real game downloads via the authorised tunnel URL with parallel ranged connections, streaming directly to disk.
-  - Archive extraction (7-Zip when installed, with pure-Rust ZIP/7z fallback), executable detection and library management.
-  - **No automatic library folder.** Before installing or playing any AnkerGames title you pick an existing folder (ideally one excluded from Windows Defender). Games extract straight into `<chosen folder>/<Title>-<id>` with a `.archie-game.json` manifest; temp archives live in `<chosen folder>/.archie/` and are deleted after install.
+  - **Automatic GitHub releases updates:** every launch briefly checks `ArcherieYT/Archie_Launcher` releases; if a newer version exists you see your current version, the new version, the release notes and an **Update now / Not now** choice. Updates are downloaded, SHA-256 verified and installed silently, then the new version restarts.
+  - **7-Zip is a required dependency:** all game archives are extracted with 7-Zip. The installer offers it as a required dependency (always installed even if optional runtimes are skipped), and downloading a game without 7-Zip shows a clear "7-Zip is needed to install …" message instead of failing mid-extraction.
+  - **Correct archive selection:** games that publish an "Online Fix" alongside the full game (e.g. BeamNG.drive) always download the full game archive, never the fix.
+  - **Robust executable detection:** uses the launcher metadata (preferred executable name) and a deeper scan with fallback scoring, so repacks with unusual layouts/launchers are found.
+  - **No automatic library folder.** Before installing or playing any AnkerGames title you pick an existing folder. Games extract straight into `<chosen folder>/<Title>-<id>` with a `.archie-game.json` manifest; temp archives live in `<chosen folder>/.archie/` and are deleted after install.
   - **Filesystem-driven AnkerGames library:** only games whose manifest is inside the currently selected folder are shown/launchable. Change the folder and the library immediately reflects what's actually there.
   - **Steam library detection:** parses `libraryfolders.vdf` and `appmanifest_*.acf` across all Steam libraries, matches titles to the catalogue and launches Steam games with `steam.exe -applaunch <appid>`.
-  - Launches AnkerGames executables directly and reports failures (missing exe/DLL, access denied, admin required, early exit) as bottom-right toasts.
+  - Launches games directly and reports detailed failures (missing exe/DLL, access denied, admin required, early exit) as bottom-right toasts.
   - **Custom games:** add any `.exe`, `.bat` or `.cmd` already on your PC. Name and working folder are derived from the executable and a background image is picked from nearby cover/screenshot images when possible; everything can be edited or set manually. Stored in `%APPDATA%\ArchieLauncher\custom-games.json`; removing a custom game only removes it from Archie, never its files.
   - **Per-game settings:** every library card has a settings button to edit the display name and background image (and, for custom games, executable, launch arguments and starting folder). Name/background overrides for AnkerGames and Steam games live in `%APPDATA%\ArchieLauncher\overrides.json`.
   - Running custom games are tracked by executable path, so Stop, running state and playtime work the same as for other games.
   - Persistent settings in `%APPDATA%\ArchieLauncher\config.json`; session in `session.json`; catalogue cache in `catalog.json`.
-- **Launcher UI (`ui/`)**: Home, Discover, live game details, Library (All / AnkerGames / Steam / Custom filters, favourites sections, per-game settings), Downloads queue, Settings and account/folder modals.
-- **Installer**: the release binary doubles as a clean installer when renamed to `ArchieLauncher-Setup.exe` (or run with `--installer`). It follows the launcher's saved theme (default **System**, with light and dark variants):
-  1. Welcome page with the optional **Install all dependencies** checkbox and summed dependency storage.
-  2. Installs the launcher to `%LOCALAPPDATA%\Programs\ArchieLauncher`, creates Desktop + Start Menu shortcuts.
-  3. Optionally installs missing runtimes (Visual C++ x64/x86, DirectX June 2010, .NET Framework 4.8, XNA 4.0 Refresh, OpenAL, PhysX) with one UAC prompt.
+  - **Low memory:** single-instance lock prevents duplicate launchers piling up, and WebView2 runs in combined low-memory mode (roughly 80–100 MB private working set instead of 400+ MB).
+- **Launcher UI (`ui/`)**: Home, Discover, live game details, Library (All / AnkerGames / Steam / Custom filters, favourites sections, per-game settings), Downloads queue, Settings and account/folder modals. Light, dark and system themes.
+- **Installer**: the release binary doubles as a clean installer when named `ArchieLauncher-Setup.exe` (or run with `--installer`). It follows the launcher's saved theme (default **System**):
+  1. If an existing install is found, asks **"Want to remove the old Archie Launcher?"** — choosing yes removes the old launcher files/shortcuts (keeping settings, games and playtime) before continuing.
+  2. Welcome page with the optional dependency list — 7-Zip is required and always installed; VC++ x64/x86, DirectX, .NET 4.8, XNA, OpenAL and PhysX are optional.
+  3. Installs the launcher to `%LOCALAPPDATA%\Programs\ArchieLauncher`, creates Desktop + Start Menu shortcuts using native Windows shortcuts (no PowerShell helper scripts).
   4. Finishes with a "You're all set" page; games folder selection happens inside the launcher when first installing/playing an AnkerGames title.
-- **Patch & uninstall (Settings → Launcher):**
-  - **Patch** re-copies the launcher into `%LOCALAPPDATA%\Programs\ArchieLauncher`, refreshes shortcuts and restarts it. Everything in `%APPDATA%\ArchieLauncher` (`config.json` settings/games folder, `session.json`, `catalog.json`, `playtime.json`, `custom-games.json`, `overrides.json`) is kept, so games, custom entries, playtime and Steam detection are unchanged.
-  - **Uninstall** closes Archie and removes the install folder and Desktop/Start Menu shortcuts. Game files and Steam libraries are never touched. An optional checkbox also deletes `%APPDATA%\ArchieLauncher` (settings, sign-in, custom games, playtime); unticked, it stays for a future reinstall.
-  - **Silent install:** `ArchieLauncher-Setup.exe --silent` performs a headless install (copies the launcher to `%LOCALAPPDATA%\Programs\ArchieLauncher`, creates shortcuts, exits 0) for setup scripts. It skips optional game runtime downloads; run the Setup UI normally if you also want those.
+- **Settings → Launcher**:
+  - **Patch & repair:** checks GitHub for the latest release, verifies the installed executable and shortcuts against it, repairs missing shortcuts, or reinstalls the latest release if anything is missing/stale.
+  - **Uninstall:** closes Archie and removes the install folder and shortcuts. Your games, games folder and Steam libraries are never touched. An optional checkbox also deletes `%APPDATA%\ArchieLauncher`.
+  - **Silent install/update:** `ArchieLauncher-Setup.exe --silent [--wait-pid <pid>] [--restart]` performs a headless install/update (removes stale launcher files, copies the new build, recreates shortcuts, optionally restarts) for updaters and setup scripts.
 
-## Installer portability
+## Release / update notes
 
-- `dist\ArchieLauncher-Setup.exe` is self-contained (~5.8 MB): no GitHub fetch and no external download for the launcher or UI.
-- If **Install all dependencies** is ticked and some runtimes are missing, it downloads only those installers from the official Microsoft/NVIDIA/Creative/OpenAL links.
-- Requires Microsoft Edge WebView2 Runtime (preinstalled on Windows 11).
+- Releases live at https://github.com/ArcherieYT/Archie_Launcher/releases with the asset `ArchieLauncher-Setup.exe` and a SHA-256 digest.
+- The repository must be public for the launcher to check releases and download updates without a GitHub login.
+- `pc-setup` installs the latest release asset automatically.
 
 ## Build
 

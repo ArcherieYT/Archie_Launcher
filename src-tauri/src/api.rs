@@ -461,9 +461,6 @@ pub fn open_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://ankergames.net/") {
         return Err("Refusing to open an unknown link.".to_string());
     }
-    std::process::Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn()
-        .map_err(|e| format!("Could not open your browser: {e}"))?;
+    crate::winutil::open_url(url).map_err(|e| format!("Could not open your browser: {e}"))?;
     Ok(())
 }

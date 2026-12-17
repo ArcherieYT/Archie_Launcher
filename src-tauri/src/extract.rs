@@ -1,6 +1,5 @@
-use std::fs::{self, File};
-use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[cfg(windows)]
@@ -8,131 +7,53 @@ use std::os::windows::process::CommandExt;
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-fn seven_zip_path() -> Option<PathBuf> {
-    for candidate in [
-        r"C:\Program Files\7-Zip\7z.exe",
-        r"C:\Program Files (x86)\7-Zip\7z.exe",
-    ] {
-        let p = PathBuf::from(candidate);
-        if p.is_file() {
-            return Some(p);
-        }
+/// 7-Zip is a required dependency: every game archive is extracted with it, because several
+/// AnkerGames repacks use RAR/7z features that the Windows fallbacks cannot handle reliably.
+pub fn seven_zip_path() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+    ];
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        candidates.insert(0, PathBuf::from(pf).join("7-Zip").join("7z.exe"));
     }
-    None
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("Programs").join("7-Zip").join("7z.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
-fn safe_join(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
-    let mut out = dest.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(part) => out.push(part),
-            _ => return Err("The archive contains an unsafe path.".to_string()),
-        }
-    }
-    Ok(out)
+pub fn is_seven_zip_installed() -> bool {
+    seven_zip_path().is_some()
 }
 
 pub fn extract_archive(archive: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| format!("Could not create game folder: {e}"))?;
-    let raw_ext = archive
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let ext = if raw_ext == "part" {
-        archive
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.rsplit('.').next())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default()
+    let seven = seven_zip_path().ok_or_else(|| {
+        "7-Zip is needed to extract this game's archive. Install 7-Zip (7-zip.org) and try again.".to_string()
+    })?;
+    let mut cmd = Command::new(&seven);
+    cmd.arg("x")
+        .arg("-y")
+        .arg("-bd")
+        .arg(format!("-o{}", dest.to_string_lossy()))
+        .arg(archive);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd.output().map_err(|e| format!("Could not start 7-Zip: {e}"))?;
+    if output.status.success() {
+        Ok(())
     } else {
-        raw_ext
-    };
-
-    // 7-Zip is far faster and handles ZIP/RAR/7z reliably. Use it when installed.
-    if let Some(seven) = seven_zip_path() {
-        let mut cmd = Command::new(&seven);
-        cmd.arg("x")
-            .arg("-y")
-            .arg("-bd")
-            .arg(format!("-o{}", dest.to_string_lossy()))
-            .arg(archive);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let output = cmd.output().map_err(|e| format!("Could not start 7-Zip: {e}"))?;
-        if output.status.success() {
-            return Ok(());
-        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let detail = if !stderr.trim().is_empty() { stderr } else { stdout };
-        return Err(format!("7-Zip could not extract the archive: {}", detail.trim().lines().last().unwrap_or("unknown error")));
-    }
-
-    match ext.as_str() {
-        "zip" => extract_zip(archive, dest),
-        "7z" => {
-            let file = File::open(archive).map_err(|e| format!("Could not open 7z archive: {e}"))?;
-            sevenz_rust2::decompress(file, dest).map_err(|e| format!("Could not extract 7z archive: {e}"))
-        }
-        "rar" => {
-            // Windows 11 ships bsdtar, which can read RAR archives.
-            let mut cmd = Command::new("tar.exe");
-            cmd.arg("-xf").arg(archive).arg("-C").arg(dest);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            let output = cmd.output().map_err(|e| format!("Could not start tar: {e}"))?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                Err("RAR archives need 7-Zip installed. Install 7-Zip and try again.".to_string())
-            }
-        }
-        _ => Err(format!("Unsupported archive format '.{ext}'.")),
+        let code = output.status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string());
+        let last = detail.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error");
+        Err(format!("7-Zip couldn't extract the archive (exit code {code}): {}", last.trim()))
     }
 }
 
-fn extract_zip(archive: &Path, dest: &Path) -> Result<(), String> {
-    let file = File::open(archive).map_err(|e| format!("Could not open archive: {e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("The archive is not a valid ZIP: {e}"))?;
-    for i in 0..zip.len() {
-        let mut entry = zip.by_index(i).map_err(|e| format!("Could not read archive entry: {e}"))?;
-        let name = entry.name().to_string();
-        if name.ends_with('/') || name.ends_with('\\') {
-            let rel = sanitize_rel(&name)?;
-            if !rel.as_os_str().is_empty() {
-                fs::create_dir_all(safe_join(dest, &rel)?).map_err(|e| e.to_string())?;
-            }
-            continue;
-        }
-        let rel = sanitize_rel(&name)?;
-        let out_path = safe_join(dest, &rel)?;
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
-        }
-        let mut out = File::create(&out_path).map_err(|e| format!("Could not create {}: {e}", out_path.display()))?;
-        io::copy(&mut entry, &mut out).map_err(|e| format!("Could not extract {name}: {e}"))?;
-    }
-    Ok(())
-}
-
-fn sanitize_rel(name: &str) -> Result<PathBuf, String> {
-    let normalized = name.replace('\\', "/");
-    let mut out = PathBuf::new();
-    for part in normalized.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." || part.contains(':') {
-            return Err("The archive contains an unsafe path.".to_string());
-        }
-        out.push(part);
-    }
-    Ok(out)
-}
-
-pub fn find_executable(root: &Path, title: &str) -> Option<PathBuf> {
+pub fn find_executable(root: &Path, title: &str, preferred: Option<&str>) -> Option<PathBuf> {
     let mut candidates: Vec<(PathBuf, usize)> = Vec::new();
     walk(root, root, 0, &mut candidates);
     let title_norm: String = title.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
@@ -144,24 +65,36 @@ pub fn find_executable(root: &Path, title: &str) -> Option<PathBuf> {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
+    let pref = preferred
+        .map(|s| s.trim().replace('/', "\\").to_lowercase())
+        .filter(|s| !s.is_empty());
+    let pref_file = pref.as_ref().and_then(|p| p.rsplit('\\').next()).map(String::from);
 
     let mut best: Option<(i32, PathBuf)> = None;
+    let mut best_skipped: Option<(i32, PathBuf)> = None;
     for (path, depth) in candidates {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
         let stem = Path::new(&fname).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let stem_norm: String = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        if fname.ends_with(".exe") && is_skipped_exe(&fname) {
+        let is_exe = fname.ends_with(".exe");
+        let is_script = fname.ends_with(".bat") || fname.ends_with(".cmd");
+        if !is_exe && !is_script {
             continue;
         }
-        let mut score = 0i32;
-        if fname.ends_with(".exe") {
-            score += 50;
-        } else if fname.ends_with(".bat") || fname.ends_with(".cmd") {
-            score += 10;
-        } else {
-            continue;
+        let skipped = is_exe && is_skipped_exe(&fname);
+        let mut score = if is_exe { 50 } else { 10 };
+        if let Some(pf) = &pref_file {
+            if &fname == pf {
+                score += 400;
+            }
         }
-        if !title_norm.is_empty() && (stem_norm == title_norm || title_norm.contains(&stem_norm) && stem_norm.len() >= 4) {
+        if let Some(p) = &pref {
+            let full = path.to_string_lossy().replace('/', "\\").to_lowercase();
+            if full.ends_with(p) {
+                score += 250;
+            }
+        }
+        if !title_norm.is_empty() && (stem_norm == title_norm || (title_norm.contains(&stem_norm) && stem_norm.len() >= 4)) {
             score += 120;
         }
         if !root_norm.is_empty() && stem_norm == root_norm {
@@ -170,19 +103,29 @@ pub fn find_executable(root: &Path, title: &str) -> Option<PathBuf> {
         if fname.contains("shipping") || fname.contains("win64") {
             score += 20;
         }
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if size > 100_000 {
-            score += 10;
+        if let Ok(meta) = fs::metadata(&path) {
+            let size = meta.len();
+            if size > 100_000 {
+                score += 10;
+            }
+            if is_exe && size < 20_000 {
+                score -= 25;
+            }
         }
-        if size < 20_000 && fname.ends_with(".exe") {
-            score -= 25;
+        if depth >= 2 {
+            score -= (depth as i32 - 1) * 4;
         }
-        score -= depth as i32 * 3;
-        if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+        if skipped {
+            // Keep skipped installers/crash handlers as a fallback, but only pick them if the archive
+            // has no normal game executable at all.
+            if best_skipped.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                best_skipped = Some((score, path));
+            }
+        } else if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
             best = Some((score, path));
         }
     }
-    best.map(|(_, p)| p)
+    best.or(best_skipped).map(|(_, p)| p)
 }
 
 fn is_skipped_exe(fname: &str) -> bool {
@@ -198,8 +141,8 @@ fn is_skipped_exe(fname: &str) -> bool {
     KEYWORDS.iter().any(|k| fname.contains(k))
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, usize)>) {
-    if depth > 5 {
+fn walk(_root: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, usize)>) {
+    if depth > 8 {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else { return };
@@ -211,24 +154,31 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, usize)>) 
             if matches!(name.as_str(), "__macosx" | "$recycle.bin" | "system volume information") {
                 continue;
             }
-            walk(root, &path, depth + 1, out);
+            walk(_root, &path, depth + 1, out);
         } else if ft.is_file() {
             out.push((path, depth));
         }
     }
 }
 
-pub fn dir_size(path: &Path) -> u64 {
-    let mut total = 0u64;
-    let Ok(entries) = fs::read_dir(path) else { return 0 };
-    for entry in entries.flatten() {
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_dir() {
-                total = total.saturating_add(dir_size(&entry.path()));
-            } else if ft.is_file() {
-                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+/// Short summary of what was actually extracted, used in the "no executable" error toast.
+pub fn summarize_dir(root: &Path) -> String {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+            if names.len() >= 8 {
+                names.push("…".to_string());
+                break;
             }
         }
     }
-    total
+    names.sort();
+    if names.is_empty() {
+        "the game folder is empty".to_string()
+    } else {
+        names.join(", ")
+    }
 }
+
+

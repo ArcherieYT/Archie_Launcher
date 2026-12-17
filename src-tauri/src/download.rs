@@ -5,6 +5,7 @@ use crate::library;
 use crate::state::{AppState, DownloadJob};
 use futures_util::StreamExt;
 use serde::Serialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
@@ -111,9 +112,14 @@ pub fn spawn_download(app: AppHandle, state: AppState, game_id: u32) -> Result<S
 }
 
 async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> Result<(), JobError> {
-    emit(app, job, "preparing", 0, 0, 0.0, 0.0, false, Some("Fetching game detailsâ€¦".to_string()));
+    emit(app, job, "preparing", 0, 0, 0.0, 0.0, false, Some("Fetching game details...".to_string()));
     let detail = api::get_game_detail(state, job.game_id).await?;
     let title = detail.get("title").and_then(serde_json::Value::as_str).unwrap_or("Game").to_string();
+    if !extract::is_seven_zip_installed() {
+        return Err(JobError::Message(format!(
+            "7-Zip is needed to install {title}. Install 7-Zip (7-zip.org), then try again."
+        )));
+    }
     let slug = detail.get("slug").and_then(serde_json::Value::as_str).unwrap_or("game").to_string();
     let poster = detail.get("poster").and_then(serde_json::Value::as_str).map(String::from);
     let cover = detail
@@ -125,17 +131,14 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
     *job.title.lock().unwrap() = title.clone();
 
     let files = detail.get("files").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
-    let file = files
-        .iter()
-        .find(|f| f.get("kind").and_then(serde_json::Value::as_str).map(|k| k == "direct").unwrap_or(false))
-        .or_else(|| files.first())
-        .ok_or_else(|| JobError::Message("AnkerGames has no downloadable file for this game.".to_string()))?;
+    let file = select_download_file(&files)
+        .ok_or_else(|| JobError::Message(format!("AnkerGames has no downloadable file for {title}.")))?;
     let file_id = file.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
     if file_id == 0 {
         return Err(JobError::Message("AnkerGames didn't return a valid file id for this game.".to_string()));
     }
 
-    emit(app, job, "authorizing", 0, 0, 0.0, 0.0, false, Some("Waiting for AnkerGames to authorise the downloadâ€¦".to_string()));
+    emit(app, job, "authorizing", 0, 0, 0.0, 0.0, false, Some("Waiting for AnkerGames to authorise the download...".to_string()));
     let auth = api::authorize_download(state, file_id).await?;
     let url = auth.get("url").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
     if url.is_empty() {
@@ -150,7 +153,13 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
         .pointer("/file/sha256")
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
+        .map(|s| s.to_ascii_lowercase())
+        .or_else(|| {
+            file.get("sha256")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase())
+        });
 
     // Probe the tunnel URL to discover the file name, total size and range support.
     let probe = state
@@ -310,7 +319,7 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
     job.bytes_done.store(total, Ordering::Relaxed);
 
     if let Some(sha) = expected_sha {
-        emit(app, job, "verifying", total, total, 0.0, 99.0, false, Some("Verifying archiveâ€¦".to_string()));
+        emit(app, job, "verifying", total, total, 0.0, 99.0, false, Some("Verifying archive...".to_string()));
         let part_check = part_path.clone();
         let actual = tauri::async_runtime::spawn_blocking(move || sha256_file(&part_check)).await.map_err(|e| JobError::Message(format!("Verification task failed: {e}")))?;
         let actual = actual?;
@@ -328,7 +337,7 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
         .map_err(|e| format!("Could not finish the download: {e}"))?;
     *job.part.lock().unwrap() = None;
 
-    emit(app, job, "extracting", total, total, 0.0, 99.0, false, Some("Extracting filesâ€¦".to_string()));
+    emit(app, job, "extracting", total, total, 0.0, 99.0, false, Some("Extracting files with 7-Zip...".to_string()));
     let safe_title = sanitize_filename(&title);
     // Install directly into the folder the user pointed at — no extra wrapper folder.
     let dest = library_root.join(format!("{safe_title}-{}", job.game_id));
@@ -350,12 +359,24 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
     let dest_c = dest.clone();
     let extract_res = tauri::async_runtime::spawn_blocking(move || extract::extract_archive(&archive_c, &dest_c))
         .await
-        .map_err(|e| format!("Extraction task failed: {e}"))?;
-    extract_res?;
+        .map_err(|e| JobError::Message(format!("Extraction task failed: {e}")))?;
+    if let Err(e) = extract_res {
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+        return Err(JobError::Message(e));
+    }
 
-    emit(app, job, "finalizing", total, total, 0.0, 99.5, false, Some("Finishing installationâ€¦".to_string()));
-    let exe_abs = extract::find_executable(&dest, &title)
-        .ok_or_else(|| JobError::Message("The extracted files don't contain a runnable game executable.".to_string()))?;
+    emit(app, job, "finalizing", total, total, 0.0, 99.5, false, Some("Finishing installation...".to_string()));
+    let preferred = preferred_executable(&detail);
+    let exe_abs = match extract::find_executable(&dest, &title, preferred.as_deref()) {
+        Some(p) => p,
+        None => {
+            let summary = extract::summarize_dir(&dest);
+            let _ = tokio::fs::remove_dir_all(&dest).await;
+            return Err(JobError::Message(format!(
+                "{title} was extracted with 7-Zip, but no runnable .exe or launcher script was found. Extracted: {summary}. This archive may use an unusual layout - try adding the game manually or check for a newer release."
+            )));
+        }
+    };
     let relative_exe = exe_abs.strip_prefix(&dest).map(|p| p.to_path_buf()).unwrap_or(exe_abs);
     let size_bytes = if size_gb > 0.0 { (size_gb * 1e9) as u64 } else { total };
     let entry = InstalledGame {
@@ -491,6 +512,68 @@ fn sha256_file(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Pick the main game archive. AnkerGames lists extras such as "Online Fix" as separate
+/// direct files too (and sometimes puts them first, e.g. BeamNG.drive) — never download those
+/// as the game itself.
+fn select_download_file(files: &[Value]) -> Option<&Value> {
+    let score = |f: &Value| -> i32 {
+        let kind = f.get("kind").and_then(Value::as_str).unwrap_or("");
+        let artifact = f.get("artifact_type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let label = f.get("label").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        let mut s = 0;
+        if kind == "direct" {
+            s += 10;
+        }
+        if artifact == "full" {
+            s += 100;
+        } else if artifact == "online_fix" || label.contains("online fix") {
+            s -= 200;
+        }
+        if label == "direct" {
+            s += 40;
+        }
+        if f.get("sha256").and_then(Value::as_str).map(|v| !v.is_empty()).unwrap_or(false) {
+            s += 5;
+        }
+        s
+    };
+    files
+        .iter()
+        .filter(|f| f.get("kind").and_then(Value::as_str) == Some("direct"))
+        .max_by_key(|f| score(f))
+        .or_else(|| files.iter().find(|f| f.get("kind").and_then(Value::as_str) == Some("direct")))
+        .or_else(|| files.first())
+}
+
+/// The launcher metadata often names the main executable (or launcher script) — use it to pick
+/// the right file when a repack has several executables.
+fn preferred_executable(detail: &Value) -> Option<String> {
+    let mut out: Option<String> = None;
+    if let Some(opts) = detail.get("launch_options") {
+        let first = opts.as_array().and_then(|a| a.first()).unwrap_or(opts);
+        if let Some(ex) = first.get("executable").and_then(Value::as_str) {
+            let t = ex.trim();
+            let lower = t.to_ascii_lowercase();
+            if lower.ends_with(".exe") || lower.ends_with(".bat") || lower.ends_with(".cmd") {
+                out = Some(t.to_string());
+            }
+        }
+    }
+    if out.is_none() {
+        if let Some(hint) = detail.get("launch_hint").and_then(Value::as_str) {
+            for tok in hint.split_whitespace() {
+                let cleaned = tok.trim_matches(|c: char| c == ',' || c == ';' || c == '"' || c == '\'' || c == '(' || c == ')');
+                let lower = cleaned.to_ascii_lowercase();
+                if lower.ends_with(".exe") || lower.ends_with(".bat") || lower.ends_with(".cmd") {
+                    out = Some(cleaned.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn parse_filename(disposition: &str) -> Option<String> {

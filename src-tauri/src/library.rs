@@ -1,4 +1,4 @@
-use crate::config::{now_secs, Config, InstalledGame};
+use crate::config::{now_secs, InstalledGame};
 use crate::state::AppState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -233,21 +233,74 @@ pub fn pids_under(_root: &Path) -> Vec<u32> {
     Vec::new()
 }
 
+#[cfg(windows)]
 pub fn kill_pids(pids: &[u32]) -> usize {
-    let mut killed = 0;
-    for pid in pids {
-        let mut cmd = std::process::Command::new("taskkill.exe");
-        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    if pids.is_empty() {
+        return 0;
+    }
+    // Kill child processes first as well.
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap != INVALID_HANDLE_VALUE && !snap.is_null() {
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    if pe.th32ParentProcessID != pe.th32ProcessID {
+                        children.entry(pe.th32ParentProcessID).or_default().push(pe.th32ProcessID);
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
         }
-        if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
-            killed += 1;
+    }
+    let mut targets: Vec<u32> = Vec::new();
+    let mut stack: Vec<u32> = pids.to_vec();
+    while let Some(pid) = stack.pop() {
+        if targets.contains(&pid) {
+            continue;
+        }
+        targets.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            for k in kids {
+                if !targets.contains(k) {
+                    stack.push(*k);
+                }
+            }
+        }
+    }
+    let mut killed = 0;
+    let my_pid = std::process::id();
+    for pid in targets {
+        if pid == 0 || pid == my_pid {
+            continue;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                if TerminateProcess(h, 1) != 0 {
+                    killed += 1;
+                }
+                CloseHandle(h);
+            }
         }
     }
     killed
+}
+
+#[cfg(not(windows))]
+pub fn kill_pids(_pids: &[u32]) -> usize {
+    0
 }
 
 pub fn playtime_path() -> PathBuf {
@@ -388,14 +441,8 @@ pub fn open_steam_uninstall(appid: &str) -> Result<(), String> {
     if find_steam_app(appid).is_none() {
         return Err("That Steam game isn't installed in your Steam library.".to_string());
     }
-    let mut cmd = std::process::Command::new("rundll32.exe");
-    cmd.args(["url.dll,FileProtocolHandler", &format!("steam://uninstall/{appid}")]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.spawn().map_err(|e| format!("Could not open Steam's uninstall dialog: {e}"))?;
+    crate::winutil::open_url(&format!("steam://uninstall/{appid}"))
+        .map_err(|e| format!("Could not open Steam's uninstall dialog: {e}"))?;
     Ok(())
 }
 

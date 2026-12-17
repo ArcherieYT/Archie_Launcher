@@ -1,5 +1,8 @@
-use crate::config::{app_data_dir, install_dir};
+use crate::config::{app_data_dir_path, install_dir};
+use crate::extract;
+use crate::library;
 use crate::state::AppState;
+use crate::winutil;
 use futures_util::future::join_all;
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -28,6 +31,16 @@ struct DepDef {
 }
 
 const DEPS: &[DepDef] = &[
+    DepDef {
+        id: "sevenzip",
+        name: "7-Zip",
+        detail: "Required archive extractor for installing games (ZIP, RAR, 7z)",
+        url: "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi",
+        filename: "7z2606-x64.msi",
+        kind: "msi",
+        args: "/qn /norestart",
+        fallback_size: 2_003_456,
+    },
     DepDef {
         id: "vcredist_x64",
         name: "Visual C++ 2015–2022 (x64)",
@@ -139,6 +152,7 @@ fn is_dep_installed(id: &str) -> bool {
     let hklm = winreg::RegKey::predef(HKEY_LOCAL_MACHINE);
     let hkcu = winreg::RegKey::predef(HKEY_CURRENT_USER);
     match id {
+        "sevenzip" => extract::is_seven_zip_installed(),
         "vcredist_x64" => {
             reg_u32(&hklm, r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64", "Installed") == Some(1)
                 || reg_u32(&hklm, r"SOFTWARE\WOW6432Node\Microsoft\VisualStudio\14.0\VC\Runtimes\x64", "Installed") == Some(1)
@@ -187,11 +201,15 @@ pub async fn list_dependencies(state: &AppState) -> Value {
     let mut total = 0u64;
     let mut missing = 0u64;
     let mut deps = Vec::new();
+    let mut missing_without_required = 0u64;
     for (d, size) in DEPS.iter().zip(sizes.into_iter()) {
         let installed = is_dep_installed(d.id);
         total += size;
         if !installed {
             missing += size;
+            if d.id != "sevenzip" {
+                missing_without_required += size;
+            }
         }
         deps.push(json!({
             "id": d.id,
@@ -199,19 +217,104 @@ pub async fn list_dependencies(state: &AppState) -> Value {
             "detail": d.detail,
             "size_bytes": size,
             "installed": installed,
+            "required": d.id == "sevenzip",
         }));
     }
     json!({
         "install_dir": install_dir().to_string_lossy(),
         "launcher_version": env!("CARGO_PKG_VERSION"),
+        "existing_install": install_dir().join("archie-launcher.exe").is_file(),
         "dependencies": deps,
         "total_bytes": total,
         "missing_bytes": missing,
+        "missing_bytes_without_required": missing_without_required,
     })
 }
 
-fn ps_quote(s: &str) -> String {
-    s.replace('\'', "''")
+fn quote_path(path: &Path) -> String {
+    format!("\"{}\"", path.to_string_lossy())
+}
+
+async fn download_dep(app: &AppHandle, state: &AppState, dep: &DepDef, temp: &Path, idx: usize, count: usize) -> Result<u64, String> {
+    emit(app, "dependency_download", &format!("Downloading {}…", dep.name), Some(dep.id), Some(0), Some(dep.fallback_size), Some(8.0 + 60.0 * idx as f64 / count as f64));
+    let dest = temp.join(dep.filename);
+    let _ = fs::remove_file(&dest);
+    let resp = state
+        .http
+        .get(dep.url)
+        .header("User-Agent", "Mozilla/5.0")
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| format!("Could not download {}: {e}", dep.name))?;
+    if !resp.status().is_success() {
+        return Err(format!("Could not download {} (HTTP {}).", dep.name, resp.status().as_u16()));
+    }
+    let total = resp.content_length().unwrap_or(dep.fallback_size);
+    let mut file = tokio::fs::File::create(&dest).await.map_err(|e| format!("Could not save {}: {e}", dep.name))?;
+    let mut stream = resp.bytes_stream();
+    let mut done = 0u64;
+    let mut last_emit = Instant::now();
+    while let Some(item) = stream.next().await {
+        let bytes = item.map_err(|e| format!("Download of {} failed: {e}", dep.name))?;
+        file.write_all(&bytes).await.map_err(|e| format!("Could not write {}: {e}", dep.name))?;
+        done += bytes.len() as u64;
+        if last_emit.elapsed().as_millis() > 120 {
+            last_emit = Instant::now();
+            let pct = if total > 0 { Some(8.0 + (68.0 * (idx as f64 + done as f64 / total as f64) / count as f64)) } else { None };
+            emit(app, "dependency_download", &format!("Downloading {}…", dep.name), Some(dep.id), Some(done), Some(total), pct);
+        }
+    }
+    file.flush().await.map_err(|e| format!("Could not finish writing {}: {e}", dep.name))?;
+    emit(app, "dependency_download", &format!("Downloaded {}", dep.name), Some(dep.id), Some(done), Some(total), Some(8.0 + 68.0 * (idx as f64 + 1.0) / count as f64));
+    Ok(done)
+}
+
+fn install_dep(app: &AppHandle, dep: &DepDef, temp: &Path, progress: f64) -> Result<(), String> {
+    emit(
+        app,
+        "dependency_install",
+        &format!("Installing {} — approve the Windows prompt if asked…", dep.name),
+        Some(dep.id),
+        None,
+        None,
+        Some(progress),
+    );
+    let file_path = temp.join(dep.filename);
+    let result = match dep.kind {
+        "directx" => {
+            let dx_dir = temp.join("directx");
+            let _ = fs::remove_dir_all(&dx_dir);
+            let mut cmd = Command::new(&file_path);
+            cmd.arg("/Q").arg(format!("/T:{}", dx_dir.to_string_lossy()));
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let extracted = cmd.status().map(|s| s.success()).unwrap_or(false);
+            let dxsetup = dx_dir.join("DXSETUP.exe");
+            if extracted && dxsetup.is_file() {
+                winutil::run_elevated_wait(&dxsetup, "/silent")
+            } else {
+                Err("Could not unpack the DirectX installer.".to_string())
+            }
+        }
+        "openal" => {
+            let oal_path = temp.join("oalinst.exe");
+            extract_openal(&file_path, &oal_path)?;
+            winutil::run_elevated_wait(&oal_path, dep.args)
+        }
+        "msi" => {
+            let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let msiexec = PathBuf::from(system_root).join("System32").join("msiexec.exe");
+            let args = format!("/i {} {}", quote_path(&file_path), dep.args);
+            winutil::run_elevated_wait(&msiexec, &args)
+        }
+        _ => winutil::run_elevated_wait(&file_path, dep.args),
+    };
+    match result {
+        Ok(code) if matches!(code, 0 | 3010 | 1641) => Ok(()),
+        Ok(code) => Err(format!("Installer exited with code {code}.")),
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn install(app: &AppHandle, state: &AppState, install_dependencies: bool) -> Result<Value, String> {
@@ -224,181 +327,56 @@ pub async fn install(app: &AppHandle, state: &AppState, install_dependencies: bo
     if !same {
         fs::copy(&current, &target).map_err(|e| format!("Could not copy the launcher into {}. Close Archie Launcher if it is open and try again. ({e})", dir.display()))?;
     }
-    create_shortcuts(&target, &dir);
+    create_shortcuts(&target, &dir)?;
     emit(app, "launcher", "Launcher installed", None, None, None, Some(8.0));
 
     let mut outcomes: Vec<(String, String, String)> = Vec::new();
+    let temp = std::env::temp_dir().join("archie-setup");
+    let _ = fs::create_dir_all(&temp);
+    let mut missing: Vec<&DepDef> = Vec::new();
+    for d in DEPS {
+        if is_dep_installed(d.id) {
+            outcomes.push((d.id.to_string(), "already".to_string(), "Already installed".to_string()));
+        } else if install_dependencies || d.id == "sevenzip" {
+            missing.push(d);
+        } else {
+            outcomes.push((d.id.to_string(), "skipped".to_string(), "Not installed".to_string()));
+        }
+    }
 
-    if install_dependencies {
-        let temp = std::env::temp_dir().join("archie-setup");
-        let _ = fs::create_dir_all(&temp);
-        let mut missing: Vec<&DepDef> = Vec::new();
-        for d in DEPS {
-            if is_dep_installed(d.id) {
-                outcomes.push((d.id.to_string(), "already".to_string(), "Already installed".to_string()));
-            } else {
-                missing.push(d);
+    let missing_count = missing.len().max(1);
+    let mut downloaded: Vec<&DepDef> = Vec::new();
+    for (idx, dep) in missing.iter().enumerate() {
+        match download_dep(app, state, dep, &temp, idx, missing_count).await {
+            Ok(_) => downloaded.push(*dep),
+            Err(e) => {
+                outcomes.retain(|o| o.0 != dep.id);
+                outcomes.push((dep.id.to_string(), "failed".to_string(), e));
             }
         }
-        let missing_count = missing.len().max(1);
-        for (idx, dep) in missing.iter().enumerate() {
-            emit(app, "dependency_download", &format!("Downloading {}…", dep.name), Some(dep.id), Some(0), Some(dep.fallback_size), Some(8.0 + 60.0 * idx as f64 / missing_count as f64));
-            let dest = temp.join(dep.filename);
-            let _ = fs::remove_file(&dest);
-            let resp = state
-                .http
-                .get(dep.url)
-                .header("User-Agent", "Mozilla/5.0")
-                .timeout(Duration::from_secs(600))
-                .send()
-                .await
-                .map_err(|e| format!("Could not download {}: {e}", dep.name))?;
-            if !resp.status().is_success() {
-                return Err(format!("Could not download {} (HTTP {}).", dep.name, resp.status().as_u16()));
-            }
-            let total = resp.content_length().unwrap_or(dep.fallback_size);
-            let mut file = tokio::fs::File::create(&dest).await.map_err(|e| format!("Could not save {}: {e}", dep.name))?;
-            let mut stream = resp.bytes_stream();
-            let mut done = 0u64;
-            let mut last_emit = Instant::now();
-            while let Some(item) = stream.next().await {
-                let bytes = item.map_err(|e| format!("Download of {} failed: {e}", dep.name))?;
-                file.write_all(&bytes).await.map_err(|e| format!("Could not write {}: {e}", dep.name))?;
-                done += bytes.len() as u64;
-                if last_emit.elapsed().as_millis() > 120 {
-                    last_emit = Instant::now();
-                    let pct = if total > 0 { Some(8.0 + (68.0 * (idx as f64 + done as f64 / total as f64) / missing_count as f64)) } else { None };
-                    emit(app, "dependency_download", &format!("Downloading {}…", dep.name), Some(dep.id), Some(done), Some(total), pct);
-                }
-            }
-            file.flush().await.map_err(|e| format!("Could not finish writing {}: {e}", dep.name))?;
-            emit(app, "dependency_download", &format!("Downloaded {}", dep.name), Some(dep.id), Some(done), Some(total), Some(8.0 + 68.0 * (idx as f64 + 1.0) / missing_count as f64));
-        }
+    }
 
-        if !missing.is_empty() {
-            emit(app, "dependency_install", "Installing dependencies — approve the Windows prompt…", None, None, None, Some(80.0));
-            let result_path = temp.join("results.json");
-            let _ = fs::remove_file(&result_path);
-            let mut script = String::new();
-            script.push_str("$ErrorActionPreference = 'Continue'\n$script:results = @()\n");
-            script.push_str("function Run-Step([string]$id, [string]$file, [string]$argLine) {\n  try {\n    if ($argLine) { $p = Start-Process -FilePath $file -ArgumentList $argLine -Wait -PassThru } else { $p = Start-Process -FilePath $file -Wait -PassThru }\n    $code = $p.ExitCode\n    $ok = ($code -eq 0 -or $code -eq 3010 -or $code -eq 1641)\n    $script:results += [pscustomobject]@{ id = $id; code = $code; ok = $ok; error = $null }\n  } catch {\n    $script:results += [pscustomobject]@{ id = $id; code = -1; ok = $false; error = $_.Exception.Message }\n  }\n}\n");
-            for dep in &missing {
-                let file_path = temp.join(dep.filename);
-                match dep.kind {
-                    "directx" => {
-                        let dx_dir = temp.join("directx");
-                        let _ = fs::remove_dir_all(&dx_dir);
-                        let extract_status = Command::new(&file_path)
-                            .arg("/Q")
-                            .arg(format!("/T:{}", dx_dir.to_string_lossy()))
-                            .status();
-                        let dxsetup = dx_dir.join("DXSETUP.exe");
-                        if extract_status.map(|s| s.success()).unwrap_or(false) && dxsetup.is_file() {
-                            script.push_str(&format!(
-                                "Run-Step '{}' '{}' '/silent'\n",
-                                ps_quote(dep.id),
-                                ps_quote(&dxsetup.to_string_lossy())
-                            ));
-                        } else {
-                            outcomes.push((dep.id.to_string(), "failed".to_string(), "Could not unpack the DirectX installer.".to_string()));
-                        }
-                    }
-                    "msi" => {
-                        let args = format!("/i \"{}\" {}", file_path.to_string_lossy(), dep.args);
-                        script.push_str(&format!(
-                            "Run-Step '{}' 'msiexec.exe' '{}'\n",
-                            ps_quote(dep.id),
-                            ps_quote(&args)
-                        ));
-                    }
-                    "openal" => {
-                        let oal_path = temp.join("oalinst.exe");
-                        match extract_openal(&file_path, &oal_path) {
-                            Ok(()) => {
-                                script.push_str(&format!(
-                                    "Run-Step '{}' '{}' '{}'\n",
-                                    ps_quote(dep.id),
-                                    ps_quote(&oal_path.to_string_lossy()),
-                                    ps_quote(dep.args)
-                                ));
-                            }
-                            Err(e) => outcomes.push((dep.id.to_string(), "failed".to_string(), e)),
-                        }
-                    }
-                    _ => {
-                        script.push_str(&format!(
-                            "Run-Step '{}' '{}' '{}'\n",
-                            ps_quote(dep.id),
-                            ps_quote(&file_path.to_string_lossy()),
-                            ps_quote(dep.args)
-                        ));
-                    }
+    if !downloaded.is_empty() {
+        let total_install = downloaded.len();
+        emit(app, "dependency_install", "Installing dependencies — approve the Windows prompts if asked…", None, None, None, Some(80.0));
+        for (idx, dep) in downloaded.iter().enumerate() {
+            let pct = 80.0 + 16.0 * (idx as f64 + 1.0) / total_install as f64;
+            let result = install_dep(app, dep, &temp, pct);
+            outcomes.retain(|o| o.0 != dep.id);
+            match result {
+                Ok(()) => {
+                    outcomes.push((dep.id.to_string(), "installed".to_string(), "Installed".to_string()));
+                    emit(app, "dependency_done", "Installed", Some(dep.id), None, None, Some(pct));
+                }
+                Err(e) => {
+                    outcomes.push((dep.id.to_string(), "failed".to_string(), e.clone()));
+                    emit(app, "dependency_failed", &e, Some(dep.id), None, None, Some(pct));
                 }
             }
-            script.push_str(&format!(
-                "$script:results | ConvertTo-Json -Depth 4 | Set-Content -Path '{}' -Encoding UTF8\n",
-                ps_quote(&result_path.to_string_lossy())
-            ));
-            let script_path = temp.join("install-deps.ps1");
-            fs::write(&script_path, script).map_err(|e| format!("Could not prepare the dependency installer: {e}"))?;
-            let ps_cmd = format!(
-                "Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File','{}') -Verb RunAs -Wait",
-                ps_quote(&script_path.to_string_lossy())
-            );
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &ps_cmd]);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            let elevated_ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-            if elevated_ok {
-                if let Ok(text) = fs::read_to_string(&result_path) {
-                    let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                    let arr: Vec<Value> = if let Some(a) = parsed.as_array() {
-                        a.clone()
-                    } else if parsed.is_object() {
-                        vec![parsed]
-                    } else {
-                        Vec::new()
-                    };
-                    for item in arr {
-                        let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-                        if id.is_empty() {
-                            continue;
-                        }
-                        let ok = item.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                        if ok {
-                            outcomes.retain(|o| o.0 != id);
-                            outcomes.push((id, "installed".to_string(), "Installed".to_string()));
-                        } else {
-                            let code = item.get("code").and_then(Value::as_i64).unwrap_or(-1);
-                            let err = item.get("error").and_then(Value::as_str).unwrap_or("").to_string();
-                            let msg = if err.to_lowercase().contains("cancel") {
-                                "Administrator permission was declined.".to_string()
-                            } else if !err.is_empty() {
-                                err
-                            } else {
-                                format!("Installer exited with code {code}.")
-                            };
-                            outcomes.retain(|o| o.0 != id);
-                            outcomes.push((id, "failed".to_string(), msg));
-                        }
-                    }
-                } else {
-                    for dep in &missing {
-                        if !outcomes.iter().any(|o| o.0 == dep.id) {
-                            outcomes.push((dep.id.to_string(), "failed".to_string(), "The dependency installer didn't report a result.".to_string()));
-                        }
-                    }
-                }
-            } else {
-                for dep in &missing {
-                    if !outcomes.iter().any(|o| o.0 == dep.id) {
-                        outcomes.push((dep.id.to_string(), "failed".to_string(), "Administrator permission was declined or the dependency installer could not start.".to_string()));
-                    }
-                }
-            }
-            emit(app, "dependencies_done", "Dependencies finished", None, None, None, Some(96.0));
         }
+        emit(app, "dependencies_done", "Dependencies finished", None, None, None, Some(96.0));
+    } else if !missing.is_empty() {
+        emit(app, "dependencies_done", "Dependencies finished", None, None, None, Some(96.0));
     }
 
     emit(app, "installed", "Installation complete", None, None, None, Some(100.0));
@@ -434,18 +412,51 @@ fn extract_openal(zip_path: &Path, dest_exe: &Path) -> Result<(), String> {
     Err("oalinst.exe was not found inside the OpenAL archive.".to_string())
 }
 
-fn create_shortcuts(exe: &Path, dir: &Path) {
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {{ $s = $ws.CreateShortcut((Join-Path $folder 'Archie Launcher.lnk')); $s.TargetPath = '{}'; $s.WorkingDirectory = '{}'; $s.IconLocation = '{},0'; $s.Description = 'Archie Launcher'; $s.Save() }}",
-        ps_quote(&exe.to_string_lossy()),
-        ps_quote(&dir.to_string_lossy()),
-        ps_quote(&exe.to_string_lossy())
-    );
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", &script]);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let _ = cmd.output();
+pub fn create_shortcuts(exe: &Path, dir: &Path) -> Result<(), String> {
+    let mut first_err: Option<String> = None;
+    for lnk in winutil::shortcut_paths() {
+        if let Err(e) = winutil::create_shortcut(&lnk, exe, dir, "Archie Launcher") {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(format!("Could not create Archie Launcher shortcuts: {e}")),
+        None => Ok(()),
+    }
+}
+
+pub fn shortcuts_present() -> bool {
+    let paths = winutil::shortcut_paths();
+    !paths.is_empty() && paths.iter().all(|p| p.is_file())
+}
+
+pub fn delete_shortcuts() {
+    for lnk in winutil::shortcut_paths() {
+        let _ = fs::remove_file(lnk);
+    }
+}
+
+fn close_launchers_in(dir: &Path) {
+    let pids = library::pids_under(dir);
+    if !pids.is_empty() {
+        library::kill_pids(&pids);
+        std::thread::sleep(Duration::from_millis(450));
+    }
+}
+
+fn remove_dir_with_retries(dir: &Path, attempts: usize) -> bool {
+    for _ in 0..attempts {
+        if !dir.exists() {
+            return true;
+        }
+        if fs::remove_dir_all(dir).is_ok() && !dir.exists() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    !dir.exists()
 }
 
 pub fn finish(app: &AppHandle) -> Result<(), String> {
@@ -462,96 +473,119 @@ pub fn finish(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_powershell_script(script: &str, name: &str) -> Result<(), String> {
-    let dir = std::env::temp_dir().join("archie-launcher-helper");
-    fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare the launcher helper: {e}"))?;
-    let path = dir.join(format!("{name}-{}.ps1", std::process::id()));
-    fs::write(&path, format!("\u{feff}{script}")).map_err(|e| format!("Could not prepare the launcher helper: {e}"))?;
-    let path_s = path.to_string_lossy().to_string();
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &path_s]);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not start the launcher helper: {e}"))
-}
-
-/// Headless install for scripts (Setup exe --silent): copies the launcher into place and creates shortcuts.
-pub fn silent_install() -> i32 {
+/// Headless install/update: Setup.exe --silent [--wait-pid <pid>] [--restart].
+/// Removes stale files from the old install, copies this build into place and recreates shortcuts.
+pub fn silent_install(wait_pid: Option<u32>, restart: bool) -> i32 {
+    if let Some(pid) = wait_pid {
+        winutil::wait_for_process_exit(pid, Duration::from_secs(25));
+        std::thread::sleep(Duration::from_millis(250));
+    }
     let current = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return 1,
     };
     let dir = install_dir();
-    if fs::create_dir_all(&dir).is_err() {
-        return 1;
-    }
     let target = dir.join("archie-launcher.exe");
     let same = current.canonicalize().ok().zip(target.canonicalize().ok()).map(|(a, b)| a == b).unwrap_or(false);
     if !same {
+        close_launchers_in(&dir);
+        if !remove_dir_with_retries(&dir, 15) {
+            return 1;
+        }
+        if fs::create_dir_all(&dir).is_err() {
+            return 1;
+        }
         let mut copied = false;
-        for _ in 0..20 {
+        for _ in 0..25 {
             if fs::copy(&current, &target).is_ok() {
                 copied = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(200));
         }
         if !copied {
             return 1;
         }
     }
-    create_shortcuts(&target, &dir);
+    if create_shortcuts(&target, &dir).is_err() && !target.is_file() {
+        return 1;
+    }
+    if restart {
+        let _ = Command::new(&target).spawn();
+    }
     if target.is_file() { 0 } else { 1 }
 }
 
-/// Reinstalls the launcher from the running build after exiting, keeping all data in APPDATA.
-pub fn patch(app: &AppHandle) -> Result<(), String> {
-    let current = std::env::current_exe().map_err(|e| format!("Could not find the launcher program: {e}"))?;
+/// Called by the installer UI after the user agrees to remove an existing install.
+pub fn remove_old_install() -> Result<String, String> {
     let dir = install_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Could not create the install folder: {e}"))?;
-    let target = dir.join("archie-launcher.exe");
-    let pid = std::process::id();
-    let temp = std::env::temp_dir().join("archie-launcher-patch");
-    fs::create_dir_all(&temp).map_err(|e| format!("Could not prepare the patch: {e}"))?;
-    let temp_exe = temp.join(format!("archie-patch-{pid}.exe"));
-    let _ = fs::remove_file(&temp_exe);
-    fs::copy(&current, &temp_exe).map_err(|e| format!("Could not prepare the patch: {e}"))?;
-    create_shortcuts(&target, &dir);
-    let script = format!(
-        "$ErrorActionPreference = 'SilentlyContinue'\ntry {{ Wait-Process -Id {pid} -Timeout 25 -ErrorAction SilentlyContinue }} catch {{}}\nStart-Sleep -Milliseconds 450\n$src = '{}'\n$target = '{}'\n$ok = $false\nfor ($i = 0; $i -lt 40; $i++) {{\n  Copy-Item -LiteralPath $src -Destination $target -Force -ErrorAction SilentlyContinue\n  if ($?) {{ $ok = $true; break }}\n  Start-Sleep -Milliseconds 250\n}}\nif ($ok) {{\n  Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\n  Start-Process -FilePath $target\n}}\nRemove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
-        ps_quote(&temp_exe.to_string_lossy()),
-        ps_quote(&target.to_string_lossy())
-    );
-    spawn_powershell_script(&script, "patch")?;
+    if !dir.exists() {
+        delete_shortcuts();
+        return Ok("No old Archie Launcher files were found — starting fresh.".to_string());
+    }
+    close_launchers_in(&dir);
+    if !remove_dir_with_retries(&dir, 20) {
+        return Err(format!("Some old files in {} are still in use. Close Archie Launcher (or any Explorer window showing that folder) and try again.", dir.display()));
+    }
+    delete_shortcuts();
+    Ok("Removed the old Archie Launcher files and shortcuts.".to_string())
+}
+
+/// Copies this executable to a temp uninstaller helper, launches it and exits the running app.
+pub fn uninstall(app: &AppHandle, remove_data: bool) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| format!("Could not find the launcher program: {e}"))?;
+    let helper = std::env::temp_dir().join(format!("archie-uninstaller-{}.exe", std::process::id()));
+    let _ = fs::remove_file(&helper);
+    fs::copy(&current, &helper).map_err(|e| format!("Could not prepare the uninstaller: {e}"))?;
+    let mut cmd = Command::new(&helper);
+    cmd.args(["--uninstall-helper", &std::process::id().to_string()]);
+    if remove_data {
+        cmd.arg("--remove-data");
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn().map_err(|e| format!("Could not start the uninstaller: {e}"))?;
     let app_c = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(700));
         app_c.exit(0);
     });
     Ok(())
 }
 
-/// Removes the installed launcher and shortcuts after exiting. Games are never touched.
-pub fn uninstall(app: &AppHandle, remove_data: bool) -> Result<(), String> {
+/// Runs inside the temp helper process after the main app exits.
+pub fn uninstall_helper(parent_pid: u32, remove_data: bool) {
+    winutil::wait_for_process_exit(parent_pid, Duration::from_secs(20));
+    std::thread::sleep(Duration::from_millis(350));
     let dir = install_dir();
-    let appdata = app_data_dir();
-    let pid = std::process::id();
-    let mut script = format!(
-        "$ErrorActionPreference = 'SilentlyContinue'\ntry {{ Wait-Process -Id {pid} -Timeout 25 -ErrorAction SilentlyContinue }} catch {{}}\nStart-Sleep -Milliseconds 450\nforeach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'))) {{\n  Remove-Item -LiteralPath (Join-Path $folder 'Archie Launcher.lnk') -Force -ErrorAction SilentlyContinue\n}}\n$dir = '{}'\nfor ($i = 0; $i -lt 25; $i++) {{\n  if (-not (Test-Path -LiteralPath $dir)) {{ break }}\n  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue\n  if (Test-Path -LiteralPath $dir) {{ Start-Sleep -Milliseconds 300 }}\n}}\n",
-        ps_quote(&dir.to_string_lossy())
-    );
+    close_launchers_in(&dir);
+    delete_shortcuts();
+    let _ = remove_dir_with_retries(&dir, 20);
     if remove_data {
-        script.push_str(&format!(
-            "Remove-Item -LiteralPath '{}' -Recurse -Force -ErrorAction SilentlyContinue\n",
-            ps_quote(&appdata.to_string_lossy())
-        ));
+        let data = app_data_dir_path();
+        let _ = remove_dir_with_retries(&data, 10);
     }
-    script.push_str("Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n");
-    spawn_powershell_script(&script, "uninstall")?;
-    let app_c = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        app_c.exit(0);
-    });
-    Ok(())
+    if let Ok(exe) = std::env::current_exe() {
+        winutil::schedule_delete_on_reboot(&exe);
+    }
+}
+
+/// Cleans up leftover temp uninstaller helpers from earlier removals (best effort).
+pub fn cleanup_temp_helpers() {
+    let temp = std::env::temp_dir();
+    if let Ok(entries) = fs::read_dir(&temp) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("archie-uninstaller-") && name.ends_with(".exe") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(temp.join("archie-launcher-helper"));
+    let _ = fs::remove_dir_all(temp.join("archie-launcher-patch"));
+    if let Ok(exe) = std::env::current_exe() {
+        if !exe.starts_with(temp.join("archie-update")) {
+            let _ = fs::remove_dir_all(temp.join("archie-update"));
+        }
+    }
 }

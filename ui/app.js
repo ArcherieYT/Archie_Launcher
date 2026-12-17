@@ -153,7 +153,8 @@
     backTarget: '#/store',
     pendingUninstall: null,
     syncing: false,
-    version: '0.1.0'
+    updateProgressHandler: null,
+    version: '0.2.0'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -284,9 +285,11 @@
   function toast(text, icon = 'checkCircle', ms = 3400) {
     const el = document.createElement('div');
     el.className = 'toast';
-    el.innerHTML = `${svg(icon)}<span>${esc(text)}</span>`;
+    const message = String(text ?? '');
+    el.innerHTML = `${svg(icon)}<span>${esc(message)}</span>`;
     $toasts.appendChild(el);
-    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 260); }, ms);
+    const duration = Math.max(ms, Math.min(11000, 2200 + message.length * 32));
+    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 260); }, duration);
   }
   function openLightbox(src) {
     $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview"><img class="lightbox-img" src="${esc(src)}" alt=""><button class="lightbox-close" data-action="close-modal" aria-label="Close">${iconInner('x')}</button></div></div>`;
@@ -419,7 +422,7 @@
     }
     if (p.phase === 'error' || p.phase === 'cancelled') {
       state.downloads.delete(job.id);
-      if (p.phase === 'error') toast(p.message || `Could not install ${job.title}`, 'alert', 6500);
+      if (p.phase === 'error') toast(p.message || `Could not install ${job.title}`, 'alert', 8500);
       else toast(p.message || `Cancelled ${job.title}`, 'x');
       updateChrome();
       render();
@@ -489,7 +492,10 @@
       toast(`Preparing ${game.title}…`, 'download');
       updateChrome();
       render();
-    }).catch(err => toast(errMsg(err), 'alert', 6500));
+    }).catch(err => {
+      const msg = errMsg(err);
+      toast(msg.includes(game.title) ? msg : `Couldn't start installing ${game.title}: ${msg}`, 'alert', 8000);
+    });
   }
   function toggleJobPause(id) {
     const job = state.downloads.get(id);
@@ -534,7 +540,8 @@
       toast(`Launching ${title}…`, 'play');
       refreshRunning();
     } catch (err) {
-      toast(errMsg(err), 'alert', 6500);
+      const msg = errMsg(err);
+      toast(msg.includes(title) ? msg : `Couldn't launch ${title}: ${msg}`, 'alert', 7500);
     }
   }
   async function stopGame(id) {
@@ -560,7 +567,7 @@
     const args = { gameId: Number(id) };
     if (entry.source === 'steam') args.steamAppId = entry.steam_app_id;
     if (entry.source === 'custom') args.customId = entry.custom_id;
-    invoke('open_folder', args).catch(err => toast(errMsg(err), 'alert', 5500));
+    invoke('open_folder', args).catch(err => toast(`Couldn't open ${entry.title || 'the game'} folder: ${errMsg(err)}`, 'alert', 6500));
   }
   function toggleFavorite(id, btn) {
     const game = BY_ID.get(id) || installedEntry(id);
@@ -615,10 +622,115 @@
   }
   async function patchLauncher() {
     try {
-      await invoke('patch_launcher');
-      toast('Patching Archie Launcher — it will restart in a moment…', 'refresh', 5000);
+      toast('Checking GitHub for the latest release…', 'refresh', 2800);
+      const res = await invoke('patch_launcher');
+      if (res && res.status === 'update') {
+        await showUpdatePrompt(res, true);
+        return;
+      }
+      if (res && res.message) toast(res.message, res.status === 'repaired' ? 'refresh' : 'checkCircle', 5200);
     } catch (err) {
-      toast(errMsg(err), 'alert', 6000);
+      toast(`Patch couldn't finish: ${errMsg(err)}`, 'alert', 8000);
+    }
+  }
+  function parseReleaseNotes(body) {
+    const lines = String(body || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const notes = [];
+    for (let line of lines) {
+      line = line.replace(/^#+\s*/, '').replace(/^[-*•]\s+/, '').replace(/^\d+[.)]\s+/, '');
+      line = line.replace(/\*\*(.*?)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+      if (!line || /^full changelog/i.test(line)) continue;
+      notes.push(line);
+      if (notes.length >= 12) break;
+    }
+    return notes.length ? notes : ['Bug fixes and performance improvements.'];
+  }
+  function updateUpdateProgress(p) {
+    p = p || {};
+    const label = document.getElementById('updateProgressLabel');
+    const pctEl = document.getElementById('updateProgressPct');
+    const fill = document.getElementById('updateProgressFill');
+    const pct = Number.isFinite(Number(p.percent)) ? Math.max(0, Math.min(100, Number(p.percent))) : 0;
+    if (label) {
+      let text = p.message || 'Working…';
+      if (p.phase === 'downloading' && Number(p.bytes_total) > 0) text = `${text} — ${fmtBytes(p.bytes_done)} / ${fmtBytes(p.bytes_total)}`;
+      label.textContent = text;
+    }
+    if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
+    if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+  }
+  function showUpdatePrompt(info, autoStart = false) {
+    return new Promise(resolve => {
+      const el = document.getElementById('updateOverlay');
+      if (!el) { resolve('skip'); return; }
+      const notes = parseReleaseNotes(info.notes);
+      const repair = info.reason === 'inconsistent';
+      const title = repair ? 'Repair Archie Launcher' : 'Update available';
+      const buttonLabel = repair ? `Reinstall v${esc(info.latest_version)}` : 'Update now';
+      el.hidden = false;
+      el.innerHTML = `<div class="update-card" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <div class="update-head">
+          <img src="assets/logo.png" alt="" class="update-logo">
+          <div><span class="update-kicker">${esc(title)}</span><div class="update-brand">Archie Launcher</div></div>
+        </div>
+        <div class="update-versions">
+          <span class="update-ver"><small>You have</small><b>v${esc(info.current_version)}</b></span>
+          <span class="update-arrow">${svg('chevronRight')}</span>
+          <span class="update-ver latest"><small>Latest on GitHub</small><b>v${esc(info.latest_version)}</b></span>
+        </div>
+        <div class="update-notes"><h3>What's new in v${esc(info.latest_version)}</h3><ul>${notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul></div>
+        <div class="inst-error update-error" id="updateError" hidden></div>
+        <div class="update-progress" id="updateProgress" hidden>
+          <div class="update-progress-head"><span id="updateProgressLabel">Preparing update…</span><b id="updateProgressPct">0%</b></div>
+          <div class="progress"><i class="progress-fill" id="updateProgressFill" style="width:0%"></i></div>
+        </div>
+        <div class="update-actions">
+          <button class="btn" type="button" id="updateSkipBtn">Not now</button>
+          <button class="btn primary" type="button" id="updateNowBtn">${svg('refresh')} ${buttonLabel}</button>
+        </div>
+      </div>`;
+      const finish = () => {
+        el.hidden = true;
+        el.innerHTML = '';
+        state.updateProgressHandler = null;
+        resolve('skip');
+      };
+      const skipBtn = document.getElementById('updateSkipBtn');
+      const nowBtn = document.getElementById('updateNowBtn');
+      const errorEl = document.getElementById('updateError');
+      const startUpdate = async () => {
+        nowBtn.disabled = true;
+        skipBtn.disabled = true;
+        document.getElementById('updateProgress').hidden = false;
+        errorEl.hidden = true;
+        state.updateProgressHandler = updateUpdateProgress;
+        updateUpdateProgress({ phase: 'starting', message: `Preparing v${info.latest_version}…`, percent: 0 });
+        try {
+          const dl = await invoke('download_update', { tag: info.tag });
+          updateUpdateProgress({ phase: 'installing', message: `Installing v${info.latest_version} — Archie Launcher will restart…`, percent: 100 });
+          await invoke('apply_update', { setupPath: dl.path });
+        } catch (err) {
+          state.updateProgressHandler = null;
+          errorEl.textContent = errMsg(err);
+          errorEl.hidden = false;
+          nowBtn.disabled = false;
+          skipBtn.disabled = false;
+          skipBtn.textContent = 'Continue without updating';
+        }
+      };
+      skipBtn.onclick = finish;
+      nowBtn.onclick = startUpdate;
+      if (autoStart) startUpdate();
+    });
+  }
+  async function checkForUpdateOnBoot() {
+    const note = document.querySelector('#bootOverlay .boot-note');
+    if (note) note.textContent = 'Checking for updates…';
+    let info = null;
+    try { info = await invoke('check_update'); } catch (e) { info = null; }
+    if (info && info.available) {
+      if (note) note.textContent = 'Update available';
+      await showUpdatePrompt(info, false);
     }
   }
   function openUninstallLauncherModal() {
@@ -1455,7 +1567,7 @@
         <section class="settings-card panel">
           <div class="settings-head"><span class="settings-icon">${svg('refresh')}</span><h3 class="settings-title">Launcher</h3></div>
           <div class="set-row">
-            <div class="set-copy"><strong>Patch &amp; reinstall</strong><p>Reinstalls Archie Launcher from this build and restarts it. Your settings, games folder, custom games, playtime and detected games are all kept.</p></div>
+            <div class="set-copy"><strong>Patch &amp; repair</strong><p>Checks GitHub for the latest release and compares it with your installed files and shortcuts. Anything missing or stale is reinstalled — settings and game data are kept.</p></div>
             <div class="set-control"><button class="btn sm" type="button" data-action="patch-launcher">${svg('refresh')} Patch</button></div>
           </div>
           <div class="set-row">
@@ -1784,13 +1896,17 @@
         const p = e.payload || {};
         toast(p.message || `${p.title || 'The game'} failed to start.`, 'alert', 6500);
       });
+      await ev.listen('update://progress', e => {
+        const p = e.payload || {};
+        if (typeof state.updateProgressHandler === 'function') state.updateProgressHandler(p);
+      });
     } catch (e) { /* events unavailable */ }
   }
 
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.1.0';
+    state.version = bootInfo.version || '0.2.0';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({
@@ -1802,9 +1918,10 @@
     });
     hydrateStaticIcons();
     applyTheme();
+    await subscribeEvents();
+    await checkForUpdateOnBoot();
     if (!location.hash) history.replaceState(null, '', '#/home');
     state.route = parseHash();
-    await subscribeEvents();
     let payload = null;
     try { payload = await invoke('get_catalogue'); } catch (e) {}
     if (payload && Array.isArray(payload.games) && payload.games.length) {
