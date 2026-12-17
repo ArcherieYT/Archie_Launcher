@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use state::AppState;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -535,6 +536,11 @@ fn apply_update(app: AppHandle, setup_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
 fn uninstall_launcher(app: AppHandle, remove_data: Option<bool>) -> Result<(), String> {
     installer::uninstall(&app, remove_data.unwrap_or(false))
 }
@@ -546,6 +552,101 @@ fn get_app_mode() -> String {
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+}
+
+static WEBVIEW_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+/// Suspends/resumes the WebView2 (hides it, lowers memory target and suspends rendering) when
+/// Archie is minimised or hidden in the tray, cutting memory to roughly 40 MB.
+fn set_webview_active(app: &AppHandle, active: bool) {
+    if WEBVIEW_ACTIVE.swap(active, Ordering::SeqCst) == active {
+        return;
+    }
+    let app_c = app.clone();
+    std::thread::spawn(move || {
+        let target = WEBVIEW_ACTIVE.load(Ordering::SeqCst);
+        if let Some(win) = app_c.get_webview_window("main") {
+            let _ = win.with_webview(move |webview| {
+                #[cfg(windows)]
+                unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::{
+                        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                    };
+                    use webview2_com::TrySuspendCompletedHandler;
+                    use windows::core::Interface;
+                    let controller = webview.controller();
+                    if target {
+                        let _ = controller.SetIsVisible(true);
+                        if let Ok(core) = controller.CoreWebView2() {
+                            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                                let _ = core3.Resume();
+                            }
+                            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                                let _ = core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                            }
+                        }
+                    } else {
+                        let _ = controller.SetIsVisible(false);
+                        if let Ok(core) = controller.CoreWebView2() {
+                            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                                let _ = core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(90));
+                        if let Ok(core) = controller.CoreWebView2() {
+                            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                                let _ = core3.TrySuspend(&handler);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn restore_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    set_webview_active(app, true);
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    restore_window(&app);
+}
+
+#[tauri::command]
+fn boot_finished(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(true);
+        let minimized = win.is_minimized().unwrap_or(false);
+        if !visible || minimized {
+            set_webview_active(&app, false);
+        }
+    }
+}
+
+#[tauri::command]
+async fn auto_rescan(state: State<'_, AppState>) -> Result<Value, String> {
+    let path = config::app_data_dir().join("last_rescan.json");
+    let now = now_secs();
+    let last = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("at").and_then(Value::as_u64))
+        .unwrap_or(0) as i64;
+    if last > 0 && now - last < 86_400 {
+        return Ok(json!({ "rescanned": false, "last_rescan_at": last }));
+    }
+    let catalogue = api::sync_catalogue(&state).await?;
+    let _ = std::fs::write(&path, json!({ "at": now }).to_string());
+    Ok(json!({ "rescanned": true, "last_rescan_at": now, "catalogue": catalogue }))
 }
 
 fn main() {
@@ -571,6 +672,12 @@ fn main() {
             winutil::focus_window("Archie Launcher");
             std::process::exit(0);
         }
+        // We are the only launcher: clean up orphaned WebView2 processes left by a previous
+        // launcher that was force-closed (otherwise the new window can come up blank).
+        let stale = winutil::kill_stale_webview_processes();
+        if stale > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
         handle
     } else {
         std::ptr::null_mut()
@@ -587,10 +694,10 @@ fn main() {
                     let _ = win.set_size(tauri::LogicalSize::new(940.0, 760.0));
                     let _ = win.set_resizable(false);
                     let _ = win.center();
+                    let _ = win.show();
                 }
             } else {
-                // Normal launcher: closing the window only hides it to the system tray so
-                // downloads and running-playtime tracking keep going.
+                let start_minimized = app.state::<AppState>().config.lock().map(|c| c.setting_bool("startMinimized", false)).unwrap_or(false);
                 let show_item = MenuItem::with_id(app, "show", "Open Archie Launcher", true, None::<&str>)?;
                 let quit_item = MenuItem::with_id(app, "quit", "Quit Archie Launcher", true, None::<&str>)?;
                 let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -600,24 +707,13 @@ fn main() {
                     .show_menu_on_left_click(false)
                     .tooltip("Archie Launcher")
                     .on_menu_event(|app, event| match event.id.as_ref() {
-                        "show" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.unminimize();
-                                let _ = w.set_focus();
-                            }
-                        }
+                        "show" => restore_window(app),
                         "quit" => app.exit(0),
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {
                         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                            let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.unminimize();
-                                let _ = w.set_focus();
-                            }
+                            restore_window(tray.app_handle());
                         }
                     });
                 if let Some(ic) = icon {
@@ -627,12 +723,40 @@ fn main() {
 
                 if let Some(win) = app.get_webview_window("main") {
                     let win_c = win.clone();
-                    win.on_window_event(move |event| {
-                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let app_c = app.handle().clone();
+                    win.on_window_event(move |event| match event {
+                        tauri::WindowEvent::CloseRequested { api, .. } => {
                             api.prevent_close();
-                            let _ = win_c.hide();
+                            let close_to_tray = app_c
+                                .state::<AppState>()
+                                .config
+                                .lock()
+                                .map(|c| c.setting_bool("closeToTray", true))
+                                .unwrap_or(true);
+                            if close_to_tray {
+                                let _ = win_c.hide();
+                                set_webview_active(&app_c, false);
+                            } else {
+                                app_c.exit(0);
+                            }
                         }
+                        tauri::WindowEvent::Resized(_) => {
+                            let minimized = win_c.is_minimized().unwrap_or(false);
+                            let visible = win_c.is_visible().unwrap_or(true);
+                            if minimized || !visible {
+                                set_webview_active(&app_c, false);
+                            } else {
+                                set_webview_active(&app_c, true);
+                            }
+                        }
+                        tauri::WindowEvent::Focused(true) => {
+                            set_webview_active(&app_c, true);
+                        }
+                        _ => {}
                     });
+                    if !start_minimized {
+                        let _ = win.show();
+                    }
                 }
             }
             Ok(())
@@ -670,6 +794,10 @@ fn main() {
             check_update,
             download_update,
             apply_update,
+            quit_app,
+            show_main_window,
+            boot_finished,
+            auto_rescan,
             uninstall_launcher,
             get_app_mode
         ])

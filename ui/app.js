@@ -127,7 +127,7 @@
     installPath: '',
     concurrent: 2, limit: 0, deleteArchive: true, fastInstall: true,
     scanSteam: true, installRuntimes: true, autoDetectExe: true,
-    pauseWhilePlaying: true, closeToTray: true, startWithOs: false, notifications: true
+    pauseWhilePlaying: true, closeToTray: true, startMinimized: false, startWithOs: false, notifications: true
   };
   const state = {
     route: { name: 'home' },
@@ -154,7 +154,7 @@
     pendingUninstall: null,
     syncing: false,
     updateProgressHandler: null,
-    version: '0.2.2'
+    version: '0.2.3'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -730,8 +730,21 @@
     try { info = await invoke('check_update'); } catch (e) { info = null; }
     if (info && info.available) {
       if (note) note.textContent = 'Update available';
+      try { await invoke('show_main_window'); } catch (e) {}
       await showUpdatePrompt(info, false);
     }
+  }
+  async function autoDailyRescan() {
+    try {
+      const res = await invoke('auto_rescan');
+      if (res && res.rescanned) {
+        if (res.catalogue && Array.isArray(res.catalogue.games)) setCatalogueData(res.catalogue);
+        await refreshLibrary();
+        updateChrome();
+        render();
+        toast('Daily rescan complete — library and catalogue refreshed.', 'refresh', 4200);
+      }
+    } catch (e) { /* stay quiet when offline; next launch retries */ }
   }
   function openUninstallLauncherModal() {
     $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="modal-card auth-card" role="dialog" aria-modal="true" aria-label="Uninstall Archie Launcher"><button class="modal-x" data-action="close-modal" aria-label="Close">${iconInner('x')}</button>
@@ -1566,9 +1579,15 @@
 
         <section class="settings-card panel">
           <div class="settings-head"><span class="settings-icon">${svg('refresh')}</span><h3 class="settings-title">Launcher</h3></div>
+          ${toggleRow('closeToTray', 'Close to tray', 'Closing the window hides Archie in the system tray so downloads and playtime keep running and reopening is instant. When off, closing quits Archie, cancels all active downloads and stops playtime tracking.')}
+          ${toggleRow('startMinimized', 'Start minimised', 'Open Archie in the background (system tray) on launch instead of showing the window. Launching it again restores the window.')}
           <div class="set-row">
             <div class="set-copy"><strong>Patch &amp; repair</strong><p>Checks GitHub for the latest release and compares it with your installed files and shortcuts. Anything missing or stale is reinstalled — settings and game data are kept.</p></div>
             <div class="set-control"><button class="btn sm" type="button" data-action="patch-launcher">${svg('refresh')} Patch</button></div>
+          </div>
+          <div class="set-row">
+            <div class="set-copy"><strong>Quit Archie Launcher</strong><p>Fully exits Archie, including the background tray process. Closing the window normally quits too unless a download or game is running.</p></div>
+            <div class="set-control"><button class="btn sm" type="button" data-action="quit-launcher">${svg('x')} Quit</button></div>
           </div>
           <div class="set-row">
             <div class="set-copy"><strong>Uninstall Archie Launcher</strong><p>Removes the launcher and its shortcuts from this PC. Game files and Steam libraries are left alone.</p></div>
@@ -1746,6 +1765,7 @@
       case 'clear-background': { if (state.gameEditor) { state.gameEditor.background = ''; renderGameSettingsModal(); } break; }
       case 'save-game-settings': saveGameSettings(); break;
       case 'patch-launcher': patchLauncher(); break;
+      case 'quit-launcher': invoke('quit_app').catch(err => toast(`Couldn't quit Archie Launcher: ${errMsg(err)}`, 'alert', 6000)); break;
       case 'uninstall-launcher': openUninstallLauncherModal(); break;
       case 'confirm-uninstall-launcher': confirmUninstallLauncher(); break;
       case 'back': navigate(state.backTarget || '#/store'); break;
@@ -1906,7 +1926,7 @@
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.2.2';
+    state.version = bootInfo.version || '0.2.3';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({
@@ -1931,6 +1951,8 @@
       await initialSync();
     }
     startRunningPoll();
+    try { await invoke('boot_finished'); } catch (e) {}
+    autoDailyRescan();
   }
   boot().catch(err => {
     const overlay = document.getElementById('bootOverlay');

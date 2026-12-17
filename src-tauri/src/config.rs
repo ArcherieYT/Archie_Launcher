@@ -45,6 +45,7 @@ pub fn default_settings() -> Value {
         "autoDetectExe": true,
         "pauseWhilePlaying": true,
         "closeToTray": true,
+        "startMinimized": false,
         "startWithOs": false,
         "notifications": true
     })

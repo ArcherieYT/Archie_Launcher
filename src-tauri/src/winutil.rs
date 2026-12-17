@@ -170,6 +170,126 @@ pub fn focus_window(title: &str) {
 #[cfg(not(windows))]
 pub fn focus_window(_title: &str) {}
 
+#[cfg(windows)]
+#[repr(C)]
+struct UnicodeStringPtr {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: *mut std::ffi::c_void,
+        process_information_class: u32,
+        process_information: *mut std::ffi::c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn process_command_line(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC0000004u32 as i32;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let mut status = NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, std::ptr::null_mut(), 0, &mut needed);
+        if status != STATUS_INFO_LENGTH_MISMATCH || needed == 0 {
+            if status < 0 {
+                // Some callers report the required length even on failure; try again if so.
+                if needed == 0 {
+                    CloseHandle(h);
+                    return None;
+                }
+            }
+        }
+        let mut buf = vec![0u8; needed.max(2) as usize];
+        status = NtQueryInformationProcess(
+            h,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            buf.len() as u32,
+            &mut needed,
+        );
+        CloseHandle(h);
+        if status < 0 {
+            return None;
+        }
+        let us = &*(buf.as_ptr() as *const UnicodeStringPtr);
+        if us.buffer.is_null() || us.length == 0 {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize);
+        Some(String::from_utf16_lossy(slice))
+    }
+}
+
+/// Kills leftover WebView2 processes from an earlier Archie Launcher process that died without
+/// cleaning up (for example after being force-closed in Task Manager). Called only when this is
+/// the single running launcher instance, so any matching WebView2 process is stale and would
+/// otherwise leave the new window blank.
+#[cfg(windows)]
+pub fn kill_stale_webview_processes() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let mut pids: Vec<u32> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return 0;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let name = String::from_utf16_lossy(&pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len())]);
+                if name.eq_ignore_ascii_case("msedgewebview2.exe") {
+                    pids.push(pe.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    let mut killed = 0;
+    for pid in pids {
+        let Some(cmd) = process_command_line(pid) else { continue };
+        let low = cmd.to_lowercase();
+        if low.contains("com.archie.launcher") || low.contains("webview-exe-name=archie-launcher.exe") {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    if TerminateProcess(h, 1) != 0 {
+                        killed += 1;
+                    }
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+    killed
+}
+
+#[cfg(not(windows))]
+pub fn kill_stale_webview_processes() -> usize {
+    0
+}
+
 /// These flags cut WebView2's memory use to well under 100 MB (combines Chromium processes and
 /// uses software rasterisation). Existing environment flags (e.g. debugging) are preserved.
 pub fn configure_low_memory_webview() {
