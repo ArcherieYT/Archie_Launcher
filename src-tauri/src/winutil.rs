@@ -124,13 +124,44 @@ pub fn single_instance_lock(_name: &str) -> (bool, *mut std::ffi::c_void) {
 
 #[cfg(windows)]
 pub fn focus_window(title: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
-    let title_w = wide(title);
-    let hwnd = unsafe { FindWindowW(std::ptr::null(), title_w.as_ptr()) };
-    if !hwnd.is_null() {
-        unsafe {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GetWindowTextLengthW, GetWindowTextW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    static FOUND: AtomicIsize = AtomicIsize::new(0);
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let title = &*(lparam as *const String);
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return 1;
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if n <= 0 {
+            return 1;
+        }
+        let text = String::from_utf16_lossy(&buf[..n as usize]);
+        // The document title is "Home · Archie Launcher" etc, so match the suffix, and never
+        // accidentally focus the "Archie Launcher Setup" window.
+        let matches = text == *title || (text.ends_with(title.as_str()) && !text.contains("Setup"));
+        if matches {
+            FOUND.store(hwnd as isize, Ordering::SeqCst);
+            return 0;
+        }
+        1
+    }
+
+    FOUND.store(0, Ordering::SeqCst);
+    let target = title.to_string();
+    unsafe {
+        EnumWindows(Some(enum_proc), &target as *const String as isize);
+        let hwnd = FOUND.load(Ordering::SeqCst) as HWND;
+        if !hwnd.is_null() {
             ShowWindow(hwnd, SW_SHOW);
             ShowWindow(hwnd, SW_RESTORE);
+            BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
         }
     }

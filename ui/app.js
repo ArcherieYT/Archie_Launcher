@@ -154,7 +154,7 @@
     pendingUninstall: null,
     syncing: false,
     updateProgressHandler: null,
-    version: '0.2.1'
+    version: '0.2.2'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -1906,7 +1906,7 @@
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.2.1';
+    state.version = bootInfo.version || '0.2.2';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({
