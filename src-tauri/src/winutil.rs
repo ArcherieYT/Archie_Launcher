@@ -122,6 +122,52 @@ pub fn single_instance_lock(_name: &str) -> (bool, *mut std::ffi::c_void) {
     (true, std::ptr::null_mut())
 }
 
+const SHOW_EVENT_NAME: &str = "Local\\ArchieLauncherShowEvent";
+
+/// Named auto-reset event used by a second launch to ask the running instance to restore its
+/// window through Tauri's own APIs (keeping Tauri's visibility/suspend state in sync).
+#[cfg(windows)]
+pub fn create_show_event() -> isize {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let name = wide(SHOW_EVENT_NAME);
+    unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) as isize }
+}
+
+#[cfg(windows)]
+pub fn signal_show_event() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent};
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    let name = wide(SHOW_EVENT_NAME);
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !h.is_null() {
+            SetEvent(h);
+            CloseHandle(h);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn wait_show_event(handle: isize) {
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    const INFINITE: u32 = 0xFFFFFFFF;
+    unsafe {
+        WaitForSingleObject(handle as *mut std::ffi::c_void, INFINITE);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn create_show_event() -> isize {
+    0
+}
+
+#[cfg(not(windows))]
+pub fn signal_show_event() {}
+
+#[cfg(not(windows))]
+pub fn wait_show_event(_handle: isize) {}
+
 #[cfg(windows)]
 pub fn focus_window(title: &str) {
     use std::sync::atomic::{AtomicIsize, Ordering};

@@ -550,7 +550,9 @@ select.field { cursor: pointer; padding-right: 4px; }
 .danger-zone { border-color: color-mix(in srgb, var(--accent) 28%, var(--line)); }
 .danger-zone .btn.danger { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: var(--accent-soft); }
 .danger-zone .btn.danger:hover { background: var(--accent); color: #fff; border-color: transparent; }
-.about-card { grid-column: 1 / -1; }
+.settings-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 17px; align-items: start; }
+.settings-col { display: flex; flex-direction: column; gap: 17px; min-width: 0; }
+.about-card { grid-column: auto; }
 .about-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 12px; color: var(--muted); }
 .about-line:last-child { border-bottom: 0; }
 .about-line b { color: var(--ink); font-weight: 600; }
@@ -592,7 +594,7 @@ html[data-compact="true"] .lib-card, html[data-compact="true"] .continue-card { 
 @media (max-width: 1020px) {
   .app { min-width: 0; }
   .rail { width: 212px; }
-  .settings-grid { grid-template-columns: 1fr; }
+  .settings-grid, .settings-cols { grid-template-columns: 1fr; }
   .lib-banner { flex-direction: column; align-items: flex-start; }
   .detail-inner { grid-template-columns: 136px minmax(0, 1fr); gap: 18px; }
   .detail-poster { width: 136px; }

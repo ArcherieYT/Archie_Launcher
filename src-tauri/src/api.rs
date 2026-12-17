@@ -458,8 +458,8 @@ pub async fn get_game_detail(state: &AppState, id: u32) -> Result<Value, String>
 }
 
 pub fn open_browser(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://ankergames.net/") {
-        return Err("Refusing to open an unknown link.".to_string());
+    if !url.starts_with("https://") {
+        return Err("Refusing to open an unsupported link.".to_string());
     }
     crate::winutil::open_url(url).map_err(|e| format!("Could not open your browser: {e}"))?;
     Ok(())

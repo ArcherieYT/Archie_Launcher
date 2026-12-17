@@ -154,7 +154,7 @@
     pendingUninstall: null,
     syncing: false,
     updateProgressHandler: null,
-    version: '0.2.3'
+    version: '0.2.4'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -745,6 +745,20 @@
         toast('Daily rescan complete — library and catalogue refreshed.', 'refresh', 4200);
       }
     } catch (e) { /* stay quiet when offline; next launch retries */ }
+  }
+  function maybeShowFirstRunNotice() {
+    if (store.get('exclusionNoticeSeen', false)) return;
+    store.set('exclusionNoticeSeen', true);
+    const folder = state.settings.installPath || '';
+    const where = folder ? ` (<strong>${esc(folder)}</strong>)` : '';
+    $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="modal-card auth-card" role="dialog" aria-modal="true" aria-label="Virus exclusion notice"><button class="modal-x" data-action="close-modal" aria-label="Close">${iconInner('x')}</button>
+      <div class="auth-head"><span class="auth-icon">${svg('shield')}</span><h3>Make sure your game folder is virus-excluded</h3><p>Windows Defender (or another antivirus) can quarantine files while Archie extracts a game, which makes installs fail. Before installing games, add your Archie games folder${where} to your antivirus exclusions.</p></div>
+      <div class="set-row" style="border:0;padding:0 0 4px">
+        <div class="set-copy"><strong>Don't know how to do this?</strong><p>Follow this short guide to exclude a folder in Windows Defender.</p></div>
+        <div class="set-control"><button class="btn sm" type="button" data-action="open-exclusion-guide">${svg('play')} Learn how to do it here</button></div>
+      </div>
+      <div class="auth-actions" style="margin-top:16px"><button class="btn primary" type="button" data-action="close-modal">OK</button></div>
+    </div></div>`;
   }
   function openUninstallLauncherModal() {
     $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="modal-card auth-card" role="dialog" aria-modal="true" aria-label="Uninstall Archie Launcher"><button class="modal-x" data-action="close-modal" aria-label="Close">${iconInner('x')}</button>
@@ -1547,64 +1561,68 @@
     const s = state.settings;
     const steamCount = (state.steamRaw || []).length;
     return `<div class="page settings-page">
-      <div class="settings-grid">
-        <section class="settings-card panel">
-          <div class="settings-head"><span class="settings-icon">${svg('sun')}</span><h3 class="settings-title">Appearance</h3></div>
-          <div class="set-row">
-            <div class="set-copy"><strong>Theme</strong></div>
-            <div class="set-control"><div class="segmented" role="group" aria-label="Theme">
-              ${['light', 'dark', 'system'].map(v => `<button type="button" class="${s.theme === v ? 'active' : ''}" data-action="set-theme" data-value="${v}">${v[0].toUpperCase() + v.slice(1)}</button>`).join('')}
-            </div></div>
-          </div>
-          ${toggleRow('compact', 'Compact density', 'Tighter spacing for smaller windows.')}
-        </section>
+      <div class="settings-cols">
+        <div class="settings-col">
+          <section class="settings-card panel">
+            <div class="settings-head"><span class="settings-icon">${svg('sun')}</span><h3 class="settings-title">Appearance</h3></div>
+            <div class="set-row">
+              <div class="set-copy"><strong>Theme</strong></div>
+              <div class="set-control"><div class="segmented" role="group" aria-label="Theme">
+                ${['light', 'dark', 'system'].map(v => `<button type="button" class="${s.theme === v ? 'active' : ''}" data-action="set-theme" data-value="${v}">${v[0].toUpperCase() + v.slice(1)}</button>`).join('')}
+              </div></div>
+            </div>
+            ${toggleRow('compact', 'Compact density', 'Tighter spacing for smaller windows.')}
+          </section>
 
-        <section class="settings-card panel">
-          <div class="settings-head"><span class="settings-icon">${svg('folder')}</span><h3 class="settings-title">Library</h3></div>
-          <div class="set-row">
-            <div class="set-copy"><strong>Games folder</strong><p>${s.installPath && !state.library.ready ? `Folder not found: ${esc(s.installPath)}. Pick an existing folder again.` : 'AnkerGames titles download and extract straight into this folder. Pick one you already have — ideally excluded from Windows Defender.'}</p></div>
-            <div class="set-control"><div class="input-row"><input class="field" value="${esc(s.installPath || '')}" placeholder="No folder selected" aria-label="Games folder" readonly><button class="btn sm" type="button" data-action="pick-folder">${s.installPath ? 'Change' : 'Choose'}</button></div></div>
-          </div>
-          ${toggleRow('scanSteam', 'Scan Steam library', `Detect installed Steam games and launch them through Steam. ${steamCount ? steamCount + ' found.' : 'None found yet.'}`)}
-        </section>
+          <section class="settings-card panel">
+            <div class="settings-head"><span class="settings-icon">${svg('folder')}</span><h3 class="settings-title">Library</h3></div>
+            <div class="set-row">
+              <div class="set-copy"><strong>Games folder</strong><p>${s.installPath && !state.library.ready ? `Folder not found: ${esc(s.installPath)}. Pick an existing folder again.` : 'AnkerGames titles download and extract straight into this folder. Pick one you already have — ideally excluded from Windows Defender.'}</p></div>
+              <div class="set-control"><div class="input-row"><input class="field" value="${esc(s.installPath || '')}" placeholder="No folder selected" aria-label="Games folder" readonly><button class="btn sm" type="button" data-action="pick-folder">${s.installPath ? 'Change' : 'Choose'}</button></div></div>
+            </div>
+            ${toggleRow('scanSteam', 'Scan Steam library', `Detect installed Steam games and launch them through Steam. ${steamCount ? steamCount + ' found.' : 'None found yet.'}`)}
+          </section>
 
-        <section class="settings-card panel">
-          <div class="settings-head"><span class="settings-icon">${svg('download')}</span><h3 class="settings-title">Downloads &amp; account</h3></div>
-          ${toggleRow('deleteArchive', 'Delete archive after install', 'Remove the downloaded archive once extraction succeeds to save disk space.')}
-          <div class="set-row">
-            <div class="set-copy"><strong>AnkerGames account</strong><p>${state.auth.signedIn ? `Signed in${state.auth.deviceName ? ' · ' + esc(state.auth.deviceName) : ''}.` : 'Not signed in. Sign in to download games.'}</p></div>
-            <div class="set-control"><button class="btn sm" type="button" data-action="open-account">${svg('users')} ${state.auth.signedIn ? 'Manage' : 'Sign in'}</button></div>
-          </div>
-        </section>
+          <section class="settings-card panel">
+            <div class="settings-head"><span class="settings-icon">${svg('download')}</span><h3 class="settings-title">Downloads &amp; account</h3></div>
+            ${toggleRow('deleteArchive', 'Delete archive after install', 'Remove the downloaded archive once extraction succeeds to save disk space.')}
+            <div class="set-row">
+              <div class="set-copy"><strong>AnkerGames account</strong><p>${state.auth.signedIn ? `Signed in${state.auth.deviceName ? ' · ' + esc(state.auth.deviceName) : ''}.` : 'Not signed in. Sign in to download games.'}</p></div>
+              <div class="set-control"><button class="btn sm" type="button" data-action="open-account">${svg('users')} ${state.auth.signedIn ? 'Manage' : 'Sign in'}</button></div>
+            </div>
+          </section>
+        </div>
 
-        <section class="settings-card panel">
-          <div class="settings-head"><span class="settings-icon">${svg('refresh')}</span><h3 class="settings-title">Launcher</h3></div>
-          ${toggleRow('closeToTray', 'Close to tray', 'Closing the window hides Archie in the system tray so downloads and playtime keep running and reopening is instant. When off, closing quits Archie, cancels all active downloads and stops playtime tracking.')}
-          ${toggleRow('startMinimized', 'Start minimised', 'Open Archie in the background (system tray) on launch instead of showing the window. Launching it again restores the window.')}
-          <div class="set-row">
-            <div class="set-copy"><strong>Patch &amp; repair</strong><p>Checks GitHub for the latest release and compares it with your installed files and shortcuts. Anything missing or stale is reinstalled — settings and game data are kept.</p></div>
-            <div class="set-control"><button class="btn sm" type="button" data-action="patch-launcher">${svg('refresh')} Patch</button></div>
-          </div>
-          <div class="set-row">
-            <div class="set-copy"><strong>Quit Archie Launcher</strong><p>Fully exits Archie, including the background tray process. Closing the window normally quits too unless a download or game is running.</p></div>
-            <div class="set-control"><button class="btn sm" type="button" data-action="quit-launcher">${svg('x')} Quit</button></div>
-          </div>
-          <div class="set-row">
-            <div class="set-copy"><strong>Uninstall Archie Launcher</strong><p>Removes the launcher and its shortcuts from this PC. Game files and Steam libraries are left alone.</p></div>
-            <div class="set-control"><button class="btn sm danger" type="button" data-action="uninstall-launcher">${svg('trash')} Uninstall</button></div>
-          </div>
-        </section>
+        <div class="settings-col">
+          <section class="settings-card panel">
+            <div class="settings-head"><span class="settings-icon">${svg('refresh')}</span><h3 class="settings-title">Launcher</h3></div>
+            ${toggleRow('closeToTray', 'Close to tray', 'Closing hides Archie in the tray so downloads and playtime keep running and reopening is instant. When off, closing quits Archie, cancels all active downloads and stops playtime tracking.')}
+            ${toggleRow('startMinimized', 'Start minimised', 'Launch hidden in the system tray; opening Archie again restores the window.')}
+            <div class="set-row">
+              <div class="set-copy"><strong>Patch &amp; repair</strong><p>Checks GitHub for the latest release and repairs or reinstalls missing/stale files. Settings and game data are kept.</p></div>
+              <div class="set-control"><button class="btn sm" type="button" data-action="patch-launcher">${svg('refresh')} Patch</button></div>
+            </div>
+            <div class="set-row">
+              <div class="set-copy"><strong>Quit Archie Launcher</strong><p>Fully exits Archie and its background tray process.</p></div>
+              <div class="set-control"><button class="btn sm" type="button" data-action="quit-launcher">${svg('x')} Quit</button></div>
+            </div>
+            <div class="set-row">
+              <div class="set-copy"><strong>Uninstall Archie Launcher</strong><p>Removes the launcher and its shortcuts; games and Steam libraries stay.</p></div>
+              <div class="set-control"><button class="btn sm danger" type="button" data-action="uninstall-launcher">${svg('trash')} Uninstall</button></div>
+            </div>
+          </section>
 
-        <section class="settings-card about-card panel">
-          <div class="settings-head"><span class="settings-icon">${svg('info')}</span><h3 class="settings-title">About</h3></div>
-          <div class="about-line"><span>Catalogue</span><b>${fmtNum((DATA.meta && DATA.meta.total) || GAMES.length || 0)} games</b></div>
-          <div class="about-line"><span>Data synced</span><b>${esc(syncedLabel)}</b></div>
-          <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.1.0')}</b></div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:13px 0 6px">
-            <button class="btn sm" type="button" data-action="refresh-catalog">${svg('refresh')} Refresh catalogue</button>
-            <button class="btn sm danger" type="button" data-action="reset-demo">${svg('trash')} Reset preferences</button>
-          </div>
-        </section>
+          <section class="settings-card about-card panel">
+            <div class="settings-head"><span class="settings-icon">${svg('info')}</span><h3 class="settings-title">About</h3></div>
+            <div class="about-line"><span>Catalogue</span><b>${fmtNum((DATA.meta && DATA.meta.total) || GAMES.length || 0)} games</b></div>
+            <div class="about-line"><span>Data synced</span><b>${esc(syncedLabel)}</b></div>
+            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.4')}</b></div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:13px 0 6px">
+              <button class="btn sm" type="button" data-action="refresh-catalog">${svg('refresh')} Refresh catalogue</button>
+              <button class="btn sm danger" type="button" data-action="reset-demo">${svg('trash')} Reset preferences</button>
+            </div>
+          </section>
+        </div>
       </div>
     </div>`;
   }
@@ -1766,6 +1784,7 @@
       case 'save-game-settings': saveGameSettings(); break;
       case 'patch-launcher': patchLauncher(); break;
       case 'quit-launcher': invoke('quit_app').catch(err => toast(`Couldn't quit Archie Launcher: ${errMsg(err)}`, 'alert', 6000)); break;
+      case 'open-exclusion-guide': invoke('open_external', { url: 'https://www.youtube.com/watch?v=s8JPi-027ac&t=9s' }).catch(err => toast(`Couldn't open the guide: ${errMsg(err)}`, 'alert', 6000)); break;
       case 'uninstall-launcher': openUninstallLauncherModal(); break;
       case 'confirm-uninstall-launcher': confirmUninstallLauncher(); break;
       case 'back': navigate(state.backTarget || '#/store'); break;
@@ -1926,7 +1945,7 @@
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.2.3';
+    state.version = bootInfo.version || '0.2.4';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({
@@ -1953,6 +1972,7 @@
     startRunningPoll();
     try { await invoke('boot_finished'); } catch (e) {}
     autoDailyRescan();
+    maybeShowFirstRunNotice();
   }
   boot().catch(err => {
     const overlay = document.getElementById('bootOverlay');

@@ -555,65 +555,82 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 static WEBVIEW_ACTIVE: AtomicBool = AtomicBool::new(true);
+static WEBVIEW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn apply_webview_active(app: &AppHandle, active: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.with_webview(move |webview| {
+            #[cfg(windows)]
+            unsafe {
+                use webview2_com::Microsoft::Web::WebView2::Win32::{
+                    ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                };
+                use webview2_com::TrySuspendCompletedHandler;
+                use windows::core::Interface;
+                let controller = webview.controller();
+                if active {
+                    let _ = controller.SetIsVisible(true);
+                    if let Ok(core) = controller.CoreWebView2() {
+                        if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                            let _ = core3.Resume();
+                        }
+                        if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                            let _ = core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+                        }
+                    }
+                } else {
+                    let _ = controller.SetIsVisible(false);
+                    if let Ok(core) = controller.CoreWebView2() {
+                        if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                            let _ = core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(90));
+                    if let Ok(core) = controller.CoreWebView2() {
+                        if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                            let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                            let _ = core3.TrySuspend(&handler);
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
 
 /// Suspends/resumes the WebView2 (hides it, lowers memory target and suspends rendering) when
-/// Archie is minimised or hidden in the tray, cutting memory to roughly 40 MB.
+/// Archie is minimised or hidden in the tray, cutting memory to roughly 32-45 MB.
 fn set_webview_active(app: &AppHandle, active: bool) {
     if WEBVIEW_ACTIVE.swap(active, Ordering::SeqCst) == active {
         return;
     }
     let app_c = app.clone();
     std::thread::spawn(move || {
-        let target = WEBVIEW_ACTIVE.load(Ordering::SeqCst);
-        if let Some(win) = app_c.get_webview_window("main") {
-            let _ = win.with_webview(move |webview| {
-                #[cfg(windows)]
-                unsafe {
-                    use webview2_com::Microsoft::Web::WebView2::Win32::{
-                        ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-                    };
-                    use webview2_com::TrySuspendCompletedHandler;
-                    use windows::core::Interface;
-                    let controller = webview.controller();
-                    if target {
-                        let _ = controller.SetIsVisible(true);
-                        if let Ok(core) = controller.CoreWebView2() {
-                            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                                let _ = core3.Resume();
-                            }
-                            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                                let _ = core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-                            }
-                        }
-                    } else {
-                        let _ = controller.SetIsVisible(false);
-                        if let Ok(core) = controller.CoreWebView2() {
-                            if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
-                                let _ = core19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(90));
-                        if let Ok(core) = controller.CoreWebView2() {
-                            if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                                let handler = TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
-                                let _ = core3.TrySuspend(&handler);
-                            }
-                        }
-                    }
-                }
-            });
+        let _guard = WEBVIEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if WEBVIEW_ACTIVE.load(Ordering::SeqCst) != active {
+            return;
         }
+        apply_webview_active(&app_c, active);
     });
 }
 
+/// Restores the hidden/minimised window through Tauri's own APIs, resuming the WebView first so
+/// the window doesn't flash white before its content repaints.
 fn restore_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-    }
-    set_webview_active(app, true);
+    let app_c = app.clone();
+    std::thread::spawn(move || {
+        let _guard = WEBVIEW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !WEBVIEW_ACTIVE.load(Ordering::SeqCst) {
+            WEBVIEW_ACTIVE.store(true, Ordering::SeqCst);
+            apply_webview_active(&app_c, true);
+        }
+        if let Some(win) = app_c.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    });
 }
 
 #[tauri::command]
@@ -665,11 +682,12 @@ fn main() {
     installer::cleanup_temp_helpers();
     winutil::configure_low_memory_webview();
 
-    // One launcher per user: re-launching just restores the existing window.
+    // One launcher per user: re-launching asks the existing instance to restore its window.
+    let mut show_event: isize = 0;
     let _instance_lock = if !is_installer_mode() {
         let (first, handle) = winutil::single_instance_lock("Local\\ArchieLauncherSingleInstance");
         if !first {
-            winutil::focus_window("Archie Launcher");
+            winutil::signal_show_event();
             std::process::exit(0);
         }
         // We are the only launcher: clean up orphaned WebView2 processes left by a previous
@@ -678,6 +696,7 @@ fn main() {
         if stale > 0 {
             std::thread::sleep(Duration::from_millis(250));
         }
+        show_event = winutil::create_show_event();
         handle
     } else {
         std::ptr::null_mut()
@@ -686,7 +705,7 @@ fn main() {
     let state = AppState::new();
     tauri::Builder::default()
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
             if is_installer_mode() {
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.set_title("Archie Launcher Setup");
@@ -757,6 +776,13 @@ fn main() {
                     if !start_minimized {
                         let _ = win.show();
                     }
+                }
+                if show_event != 0 {
+                    let app_wait = app.handle().clone();
+                    std::thread::spawn(move || loop {
+                        winutil::wait_show_event(show_event);
+                        restore_window(&app_wait);
+                    });
                 }
             }
             Ok(())
