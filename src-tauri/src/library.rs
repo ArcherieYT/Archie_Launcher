@@ -303,6 +303,36 @@ pub fn kill_pids(_pids: &[u32]) -> usize {
     0
 }
 
+/// Terminates exactly the given PIDs without touching child processes (used to close the old
+/// launcher while the installer is still sharing its WebView2 browser process).
+#[cfg(windows)]
+pub fn terminate_pids(pids: &[u32]) -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let mut killed = 0;
+    let my_pid = std::process::id();
+    for pid in pids {
+        if *pid == 0 || *pid == my_pid {
+            continue;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, *pid);
+            if !h.is_null() {
+                if TerminateProcess(h, 1) != 0 {
+                    killed += 1;
+                }
+                CloseHandle(h);
+            }
+        }
+    }
+    killed
+}
+
+#[cfg(not(windows))]
+pub fn terminate_pids(_pids: &[u32]) -> usize {
+    0
+}
+
 pub fn playtime_path() -> PathBuf {
     crate::config::app_data_dir().join("playtime.json")
 }

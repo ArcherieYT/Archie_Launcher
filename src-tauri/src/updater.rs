@@ -12,7 +12,22 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 pub const REPO: &str = "ArcherieYT/Archie_Launcher";
-pub const ASSET_NAME: &str = "ArchieLauncher-Setup.exe";
+pub const ASSET_PREFIX: &str = "archielauncher-setup-";
+pub const LEGACY_ASSET_NAME: &str = "ArchieLauncher-Setup.exe";
+
+fn asset_priority(name: &str, version: &str) -> i32 {
+    let lower = name.to_ascii_lowercase();
+    let expected = format!("{}{}.exe", ASSET_PREFIX, version.to_ascii_lowercase());
+    if lower == expected {
+        100
+    } else if lower.starts_with(ASSET_PREFIX) && lower.ends_with(".exe") {
+        60
+    } else if lower == LEGACY_ASSET_NAME.to_ascii_lowercase() {
+        10
+    } else {
+        0
+    }
+}
 
 #[derive(Serialize, Clone)]
 struct UpdateProgress {
@@ -111,11 +126,13 @@ async fn fetch_release(http: &reqwest::Client, path: &str) -> Result<ReleaseInfo
     let version = tag.trim_start_matches(['v', 'V']).to_string();
     let notes = v.get("body").and_then(Value::as_str).unwrap_or("").to_string();
     let html_url = v.get("html_url").and_then(Value::as_str).unwrap_or("https://github.com/ArcherieYT/Archie_Launcher/releases").to_string();
-    let mut asset = None;
+    let mut asset: Option<ReleaseAsset> = None;
+    let mut best_priority = 0;
     if let Some(assets) = v.get("assets").and_then(Value::as_array) {
         for a in assets {
             let name = a.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.eq_ignore_ascii_case(ASSET_NAME) {
+            let priority = asset_priority(name, &version);
+            if priority > best_priority {
                 let url = a.get("browser_download_url").and_then(Value::as_str).unwrap_or("").to_string();
                 let size = a.get("size").and_then(Value::as_u64).unwrap_or(0);
                 let sha256 = a
@@ -124,8 +141,8 @@ async fn fetch_release(http: &reqwest::Client, path: &str) -> Result<ReleaseInfo
                     .and_then(|d| d.strip_prefix("sha256:"))
                     .map(|s| s.to_ascii_lowercase())
                     .filter(|s| s.len() == 64);
+                best_priority = priority;
                 asset = Some(ReleaseAsset { name: name.to_string(), url, size, sha256 });
-                break;
             }
         }
     }
@@ -151,7 +168,10 @@ pub async fn check_update(http: &reqwest::Client) -> Result<Value, String> {
             "latest_version": rel.version,
         }));
     }
-    let asset = rel.asset.clone().ok_or_else(|| format!("Release {} doesn't include {}.", rel.tag, ASSET_NAME))?;
+    let asset = rel
+        .asset
+        .clone()
+        .ok_or_else(|| format!("Release {} doesn't include an installer (archielauncher-setup-*.exe).", rel.tag))?;
     Ok(json!({
         "available": true,
         "current_version": cur,
@@ -165,7 +185,10 @@ pub async fn check_update(http: &reqwest::Client) -> Result<Value, String> {
 
 pub async fn download_update(app: &AppHandle, state: &AppState, tag: String) -> Result<Value, String> {
     let rel = fetch_release(&state.http, &format!("tags/{tag}")).await?;
-    let asset = rel.asset.clone().ok_or_else(|| format!("Release {} doesn't include {}.", rel.tag, ASSET_NAME))?;
+    let asset = rel
+        .asset
+        .clone()
+        .ok_or_else(|| format!("Release {} doesn't include an installer (archielauncher-setup-*.exe).", rel.tag))?;
     if !asset.url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) {
         return Err("The release download link wasn't from the Archie Launcher GitHub page.".to_string());
     }
@@ -174,7 +197,13 @@ pub async fn download_update(app: &AppHandle, state: &AppState, tag: String) -> 
     let temp_dir = std::env::temp_dir().join("archie-update");
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir).map_err(|e| format!("Could not prepare the update folder: {e}"))?;
-    let dest = temp_dir.join(ASSET_NAME);
+    let temp_name = Path::new(&asset.name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("archielauncher-setup-update.exe")
+        .to_string();
+    let dest = temp_dir.join(temp_name);
 
     emit(app, "starting", &format!("Connecting to GitHub for v{}…", rel.version), 0, asset.size, 0.0);
     let resp = state
@@ -288,7 +317,10 @@ pub async fn check_patch(http: &reqwest::Client) -> Result<Value, String> {
         }
     }
     if newer || inconsistent {
-        let asset = rel.asset.clone().ok_or_else(|| format!("Release {} doesn't include {}.", rel.tag, ASSET_NAME))?;
+        let asset = rel
+            .asset
+            .clone()
+            .ok_or_else(|| format!("Release {} doesn't include an installer (archielauncher-setup-*.exe).", rel.tag))?;
         return Ok(json!({
             "status": "update",
             "reason": if newer { "newer" } else { "inconsistent" },

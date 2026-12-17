@@ -34,14 +34,16 @@ A sleek, local-first PC game launcher built with **Rust + Tauri 2** and a clean-
 
 ## Release / update notes
 
-- Releases live at https://github.com/ArcherieYT/Archie_Launcher/releases with the asset `ArchieLauncher-Setup.exe` and a SHA-256 digest.
+- Releases live at https://github.com/ArcherieYT/Archie_Launcher/releases with a versioned installer asset named `archielauncher-setup-<version>.exe` (for example `archielauncher-setup-0.2.1.exe`) and a SHA-256 digest.
+- The version in `Cargo.toml`, `tauri.conf.json` and the app footer always matches the release tag `v<version>`.
 - The repository must be public for the launcher to check releases and download updates without a GitHub login.
-- `pc-setup` installs the latest release asset automatically.
+- The updater looks for `archielauncher-setup-<latest-version>.exe` (any `archielauncher-setup-*.exe` fallback), and the release v0.2.1 also carries a legacy `ArchieLauncher-Setup.exe` alias so installed v0.2.0 copies can auto-update once.
+- `pc-setup` installs the latest `archielauncher-setup-*.exe` release asset automatically.
 
 ## Build
 
 ```powershell
-cd src-tauri
-cargo build --release
-Copy-Item target\release\archie-launcher.exe ..\dist\ArchieLauncher-Setup.exe -Force
+.\package.ps1
 ```
+
+That reads the version from `src-tauri\Cargo.toml`, builds the release exe and writes `dist\archielauncher-setup-<version>.exe`.

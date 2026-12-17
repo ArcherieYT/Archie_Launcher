@@ -441,8 +441,15 @@ pub fn delete_shortcuts() {
 fn close_launchers_in(dir: &Path) {
     let pids = library::pids_under(dir);
     if !pids.is_empty() {
-        library::kill_pids(&pids);
-        std::thread::sleep(Duration::from_millis(450));
+        // Only terminate the launcher process itself. Killing its child tree would also kill the
+        // shared WebView2 browser process that is still rendering this installer window.
+        library::terminate_pids(&pids);
+        for _ in 0..20 {
+            if library::pids_under(dir).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
