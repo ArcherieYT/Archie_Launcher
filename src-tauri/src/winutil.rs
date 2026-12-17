@@ -384,7 +384,7 @@ pub fn create_shortcut(lnk_path: &Path, target: &Path, working_dir: &Path, descr
     let target_w = wide(&target.to_string_lossy());
     let work_w = wide(&working_dir.to_string_lossy());
     let desc_w = wide(description);
-    let icon_w = wide(&format!("{},0", target.to_string_lossy()));
+    let icon_w = wide(&target.to_string_lossy());
     let lnk_w = wide(&lnk_path.to_string_lossy());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

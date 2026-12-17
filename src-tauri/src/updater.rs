@@ -337,8 +337,11 @@ pub async fn check_patch(http: &reqwest::Client) -> Result<Value, String> {
             },
         }));
     }
-    if !installer::shortcuts_present() {
-        installer::create_shortcuts(&installed_exe, &dir)?;
+    // Always refresh shortcuts so older shortcuts with a broken icon location (the icon path
+    // used to include an extra ",0") get repaired. Rewriting them is instant and local.
+    let missing = !installer::shortcuts_present();
+    installer::create_shortcuts(&installed_exe, &dir)?;
+    if missing {
         return Ok(json!({
             "status": "repaired",
             "message": format!("Archie Launcher v{cur} is up to date — repaired missing shortcuts."),
@@ -346,6 +349,6 @@ pub async fn check_patch(http: &reqwest::Client) -> Result<Value, String> {
     }
     Ok(json!({
         "status": "ok",
-        "message": format!("Archie Launcher v{cur} is up to date — files verified against GitHub."),
+        "message": format!("Archie Launcher v{cur} is up to date — files verified and shortcuts refreshed."),
     }))
 }
