@@ -466,6 +466,60 @@ fn remove_dir_with_retries(dir: &Path, attempts: usize) -> bool {
     !dir.exists()
 }
 
+/// Deletes everything inside `dir` (keeping the folder itself) with retries. Safe even when a
+/// process still holds the folder open as its working directory, where deleting the folder fails
+/// after its contents are already gone.
+fn clear_dir_with_retries(dir: &Path, attempts: usize) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    for _ in 0..attempts {
+        let mut failed = false;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let result = if path.is_dir() {
+                    fs::remove_dir_all(&path)
+                } else {
+                    fs::remove_file(&path)
+                };
+                if result.is_err() && path.exists() {
+                    failed = true;
+                }
+            }
+        }
+        if !failed {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    fs::read_dir(dir).map(|mut entries| entries.next().is_none()).unwrap_or(true)
+}
+
+/// Replaces the installed launcher without deleting its folder first. Copying to a sibling staging
+/// file and renaming it over the target keeps the previous install intact if anything fails.
+fn replace_launcher_file(src: &Path, dir: &Path, target: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let staging = dir.join("archie-launcher.new.exe");
+    for _ in 0..40 {
+        let _ = fs::remove_file(&staging);
+        if fs::copy(src, &staging).is_ok() {
+            for _ in 0..40 {
+                if fs::rename(&staging, target).is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let _ = fs::remove_file(&staging);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    false
+}
+
 pub fn finish(app: &AppHandle) -> Result<(), String> {
     let exe = install_dir().join("archie-launcher.exe");
     if !exe.is_file() {
@@ -496,21 +550,7 @@ pub fn silent_install(wait_pid: Option<u32>, restart: bool) -> i32 {
     let same = current.canonicalize().ok().zip(target.canonicalize().ok()).map(|(a, b)| a == b).unwrap_or(false);
     if !same {
         close_launchers_in(&dir);
-        if !remove_dir_with_retries(&dir, 15) {
-            return 1;
-        }
-        if fs::create_dir_all(&dir).is_err() {
-            return 1;
-        }
-        let mut copied = false;
-        for _ in 0..25 {
-            if fs::copy(&current, &target).is_ok() {
-                copied = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        if !copied {
+        if !replace_launcher_file(&current, &dir, &target) {
             return 1;
         }
     }
@@ -518,7 +558,11 @@ pub fn silent_install(wait_pid: Option<u32>, restart: bool) -> i32 {
         return 1;
     }
     if restart {
-        let _ = Command::new(&target).spawn();
+        let mut cmd = Command::new(&target);
+        cmd.current_dir(&dir);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn();
     }
     if target.is_file() { 0 } else { 1 }
 }
@@ -531,9 +575,12 @@ pub fn remove_old_install() -> Result<String, String> {
         return Ok("No old Archie Launcher files were found — starting fresh.".to_string());
     }
     close_launchers_in(&dir);
-    if !remove_dir_with_retries(&dir, 20) {
+    if !clear_dir_with_retries(&dir, 20) {
         return Err(format!("Some old files in {} are still in use. Close Archie Launcher (or any Explorer window showing that folder) and try again.", dir.display()));
     }
+    // Best effort: if the folder is locked as some process's working directory, an empty folder is
+    // harmless and the installer will use it.
+    let _ = fs::remove_dir(&dir);
     delete_shortcuts();
     Ok("Removed the old Archie Launcher files and shortcuts.".to_string())
 }
@@ -549,6 +596,7 @@ pub fn uninstall(app: &AppHandle, remove_data: bool) -> Result<(), String> {
     if remove_data {
         cmd.arg("--remove-data");
     }
+    cmd.current_dir(std::env::temp_dir());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.spawn().map_err(|e| format!("Could not start the uninstaller: {e}"))?;
@@ -567,7 +615,8 @@ pub fn uninstall_helper(parent_pid: u32, remove_data: bool) {
     let dir = install_dir();
     close_launchers_in(&dir);
     delete_shortcuts();
-    let _ = remove_dir_with_retries(&dir, 20);
+    let _ = clear_dir_with_retries(&dir, 20);
+    let _ = remove_dir_with_retries(&dir, 5);
     if remove_data {
         let data = app_data_dir_path();
         let _ = remove_dir_with_retries(&data, 10);

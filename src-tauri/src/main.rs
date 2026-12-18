@@ -667,6 +667,9 @@ async fn auto_rescan(state: State<'_, AppState>) -> Result<Value, String> {
 }
 
 fn main() {
+    // Release any handle on the install directory inherited from the parent process (e.g. when
+    // the launcher spawns the updater or uninstall helper from its own folder).
+    let _ = std::env::set_current_dir(std::env::temp_dir());
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--silent") {
         let wait_pid = arg_value(&args, "--wait-pid").and_then(|s| s.parse::<u32>().ok());

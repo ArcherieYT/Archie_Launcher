@@ -262,6 +262,9 @@ pub fn apply_update(app: &AppHandle, setup_path: String) -> Result<(), String> {
     let pid = std::process::id().to_string();
     let mut cmd = Command::new(&path);
     cmd.args(["--silent", "--wait-pid", &pid, "--restart"]);
+    // Never inherit the launcher's install directory as the updater's working directory:
+    // Windows keeps a handle on a process's CWD, which would stop the installer replacing files.
+    cmd.current_dir(std::env::temp_dir());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
