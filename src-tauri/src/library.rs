@@ -413,20 +413,78 @@ pub fn sync_playtime(state: &AppState, anker: &[InstalledGame], steam: &[SteamAp
     live
 }
 
+#[cfg(windows)]
+fn all_process_paths() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let mut out = Vec::new();
+    let my_pid = std::process::id();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return out;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let pid = pe.th32ProcessID;
+                if pid != 0 && pid != my_pid {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !h.is_null() {
+                        let mut buf = [0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                            out.push(String::from_utf16_lossy(&buf[..len as usize]).replace('/', "\\").to_lowercase());
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn all_process_paths() -> Vec<String> {
+    Vec::new()
+}
+
+/// Single process snapshot for every game instead of one full snapshot per installed title.
 pub fn running_keys(anker: &[InstalledGame], steam: &[SteamApp], custom: &[crate::custom::CustomGame]) -> Vec<String> {
+    let paths = all_process_paths();
+    let any_under = |root: &Path| {
+        let root_norm = root.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        if root_norm.is_empty() {
+            return false;
+        }
+        let mut prefix = root_norm.clone();
+        prefix.push('\\');
+        paths.iter().any(|p| p == &root_norm || p.starts_with(&prefix))
+    };
     let mut out = Vec::new();
     for g in anker {
-        if !pids_under(Path::new(&g.root)).is_empty() {
+        if any_under(Path::new(&g.root)) {
             out.push(anker_key(g.id));
         }
     }
     for a in steam {
-        if !pids_under(&a.root).is_empty() {
+        if any_under(&a.root) {
             out.push(steam_key(&a.appid));
         }
     }
     for c in custom {
-        if !pids_exact(Path::new(&c.executable)).is_empty() {
+        let want = Path::new(&c.executable).to_string_lossy().replace('/', "\\").to_lowercase();
+        if !want.is_empty() && paths.iter().any(|p| p == &want) {
             out.push(custom_key(&c.custom_id));
         }
     }

@@ -336,20 +336,10 @@ pub fn kill_stale_webview_processes() -> usize {
     0
 }
 
-/// These flags cut WebView2's memory use to well under 100 MB (combines Chromium processes and
-/// uses software rasterisation). Existing environment flags (e.g. debugging) are preserved.
-pub fn configure_low_memory_webview() {
-    let mut args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
-    for flag in ["--single-process", "--disable-gpu"] {
-        if !args.split_whitespace().any(|a| a == flag) {
-            if !args.is_empty() {
-                args.push(' ');
-            }
-            args.push_str(flag);
-        }
-    }
-    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
-}
+/// Do not force `--disable-gpu` / `--single-process` here. Software rasterisation capped scrolling
+/// at roughly 20 fps because every frame had to be composited on the CPU. Memory is still kept low
+/// while Archie is minimised via WebView2's memory-usage target level and suspension (main.rs).
+pub fn configure_webview() {}
 
 pub fn desktop_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").map(PathBuf::from).map(|p| p.join("Desktop"))

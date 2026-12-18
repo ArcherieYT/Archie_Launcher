@@ -680,7 +680,7 @@ fn main() {
         std::process::exit(0);
     }
     installer::cleanup_temp_helpers();
-    winutil::configure_low_memory_webview();
+    winutil::configure_webview();
 
     // One launcher per user: re-launching asks the existing instance to restore its window.
     let mut show_event: isize = 0;

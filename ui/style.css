@@ -200,7 +200,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .avatar-btn { width: 38px; height: 38px; padding: 0; border-radius: 50%; overflow: hidden; border: 2px solid var(--surface); box-shadow: var(--shadow-sm); background: #2a2d33; }
 .avatar-btn img { width: 100%; height: 100%; object-fit: cover; }
 
-.view { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 26px 30px 56px; scroll-behavior: smooth; }
+.view { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 26px 30px 56px; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .page { width: 100%; max-width: 1460px; margin: 0 auto; }
 .page>*:first-child { margin-top: 0; }
 
@@ -302,7 +302,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .queue-bar i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 
 .shelf-wrap { position: relative; min-width: 0; }
-.shelf { display: flex; gap: 16px; overflow-x: auto; scroll-behavior: smooth; padding: 2px 2px 8px; margin: -2px -2px 0; scrollbar-width: none; }
+.shelf { display: flex; gap: 16px; overflow-x: auto; padding: 2px 2px 8px; margin: -2px -2px 0; scrollbar-width: none; }
 .shelf::-webkit-scrollbar { display: none; }
 .shelf .poster-card { flex: 0 0 164px; width: 164px; }
 .shelf .continue-card { flex: 0 0 280px; width: 280px; }
@@ -446,7 +446,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .seg button.active { background: var(--surface-2); color: var(--ink); box-shadow: var(--shadow-sm); }
 .seg button .ico { width: 14px; height: 14px; }
 .lib-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 17px; }
-.lib-card { position: relative; height: 186px; border-radius: var(--r-lg); overflow: hidden; background: #111; color: #fff; border: 1px solid rgba(255, 255, 255, .06); box-shadow: var(--shadow-sm); cursor: pointer; }
+.lib-card { position: relative; height: 186px; border-radius: var(--r-lg); overflow: hidden; background: #111; color: #fff; border: 1px solid rgba(255, 255, 255, .06); box-shadow: var(--shadow-sm); cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 300px 186px; }
 .lib-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transition: transform .4s ease; }
 .lib-card:hover .lib-bg { transform: scale(1.035); }
 .lib-shade { position: absolute; inset: 0; background: linear-gradient(0deg, rgba(8, 10, 12, .92) 0%, rgba(8, 10, 12, .3) 55%, rgba(8, 10, 12, .04) 100%); }
@@ -758,3 +758,15 @@ html[data-compact="true"] .lib-card, html[data-compact="true"] .continue-card { 
 .update-error { margin-bottom: 14px; }
 .toast { max-width: 460px; align-items: flex-start; line-height: 1.4; white-space: pre-line; }
 .toast .ico { margin-top: 1px; }
+
+/* ---------- low performance mode (removes backdrop blur effects) ---------- */
+html[data-low-perf="true"] .topbar,
+html[data-low-perf="true"] .btn.glass,
+html[data-low-perf="true"] .hero-kicker,
+html[data-low-perf="true"] .corner-badge,
+html[data-low-perf="true"] .continue-badge,
+html[data-low-perf="true"] .lib-badge,
+html[data-low-perf="true"] .lib-action,
+html[data-low-perf="true"] .lib-fav,
+html[data-low-perf="true"] .modal-back,
+html[data-low-perf="true"] .update-overlay { backdrop-filter: none; -webkit-backdrop-filter: none; }

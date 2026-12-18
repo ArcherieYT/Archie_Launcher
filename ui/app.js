@@ -17,6 +17,9 @@
   const $view = document.getElementById('view');
   const $toasts = document.getElementById('toasts');
   const $modal = document.getElementById('modalRoot');
+  let lastScrollAt = 0;
+  $view.addEventListener('scroll', () => { lastScrollAt = performance.now(); }, { passive: true });
+  const isScrolling = () => performance.now() - lastScrollAt < 350;
 
   /* ---------------- helpers ---------------- */
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -123,7 +126,7 @@
 
   /* ---------------- defaults & state ---------------- */
   const DEFAULT_SETTINGS = {
-    theme: 'system', compact: false,
+    theme: 'system', compact: false, lowPerf: false,
     installPath: '',
     concurrent: 2, limit: 0, deleteArchive: true, fastInstall: true,
     scanSteam: true, installRuntimes: true, autoDetectExe: true,
@@ -154,7 +157,7 @@
     pendingUninstall: null,
     syncing: false,
     updateProgressHandler: null,
-    version: '0.2.6'
+    version: '0.2.7'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -236,7 +239,7 @@
     } catch (e) { /* keep current list */ }
   }
   async function syncLibraryIfChanged() {
-    if (librarySyncing) return;
+    if (librarySyncing || document.hidden || isScrolling()) return;
     librarySyncing = true;
     try {
       const payload = await invoke('get_library');
@@ -282,6 +285,7 @@
     const eff = effectiveTheme();
     document.documentElement.dataset.theme = eff;
     document.documentElement.dataset.compact = state.settings.compact ? 'true' : 'false';
+    document.documentElement.dataset.lowPerf = state.settings.lowPerf ? 'true' : 'false';
     const btn = document.getElementById('themeBtn');
     if (btn) btn.innerHTML = svg(eff === 'dark' ? 'sun' : 'moon');
   }
@@ -455,7 +459,12 @@
       return;
     }
     updateChrome();
-    if (state.route.name === 'downloads' || (state.route.name === 'game' && state.route.id === job.gameId)) render();
+    if (state.route.name === 'downloads') updateDownloadCard(job);
+    else if (state.route.name === 'game' && state.route.id === job.gameId) {
+      const btn = document.querySelector('[data-detail-job]');
+      if (btn) btn.innerHTML = `${svg('download')} ${Math.floor(job.progress || 0)}% · View download`;
+      else render();
+    }
   }
   function openLibraryGate(game) {
     state.pendingInstall = game || null;
@@ -956,7 +965,7 @@
   function startRunningPoll() {
     if (runningTimer) clearInterval(runningTimer);
     refreshRunning();
-    runningTimer = setInterval(refreshRunning, 1200);
+    runningTimer = setInterval(() => { if (!document.hidden && !isScrolling()) refreshRunning(); }, 1200);
   }
 
   /* ---------------- shared components ---------------- */
@@ -1061,7 +1070,7 @@
         [`zap`, `${fmtNum(g.weekly_downloads)} this week`]
       ];
       return `<div class="hero-slide${i === 0 ? ' active' : ''}" data-slide="${i}">
-        <img class="hero-bg" referrerpolicy="no-referrer" src="${esc(g.cover || g.poster || '')}" alt="">
+        <img class="hero-bg" decoding="async" referrerpolicy="no-referrer" src="${esc(g.cover || g.poster || '')}" alt="">
         <div class="hero-shade"></div>
         <div class="hero-content">
           <span class="hero-kicker"><span class="status-dot"></span> Spotlight · ${esc(primaryGenre(g))}</span>
@@ -1239,7 +1248,7 @@
       return `<button class="btn primary lg" data-action="play" data-id="${g.id}">${svg('play')} Play now</button>`;
     }
     const job = getActiveJobForGame(g.id);
-    if (job) return `<button class="btn primary lg" data-action="go-downloads">${svg('download')} ${Math.floor(job.progress)}% · View download</button>`;
+    if (job) return `<button class="btn primary lg" data-action="go-downloads" data-detail-job="${esc(job.id)}">${svg('download')} ${Math.floor(job.progress)}% · View download</button>`;
     return `<button class="btn primary lg" data-action="install" data-id="${g.id}">${svg('download')} Install · ${esc(fmtSizeGB(g.size_gb))}</button>`;
   }
   function similarGames(g) {
@@ -1315,10 +1324,10 @@
     return `<div class="page detail-page">
       <a class="back-link" href="${back.target}" data-action="back">${svg('chevronLeft')} Back to ${esc(back.label)}</a>
       <section class="detail-hero">
-        <img class="detail-bg" referrerpolicy="no-referrer" src="${esc((entry && entry.cover) || g.cover || g.poster || '')}" alt="">
+        <img class="detail-bg" decoding="async" referrerpolicy="no-referrer" src="${esc((entry && entry.cover) || g.cover || g.poster || '')}" alt="">
         <div class="detail-shade"></div>
         <div class="detail-inner">
-          <div class="detail-poster img-wrap"><span class="img-ph">${esc(initialOf(displayTitle))}</span><img class="img-cover" referrerpolicy="no-referrer" src="${esc((entry && entry.poster) || g.poster || '')}" alt=""></div>
+          <div class="detail-poster img-wrap"><span class="img-ph">${esc(initialOf(displayTitle))}</span><img class="img-cover" decoding="async" referrerpolicy="no-referrer" src="${esc((entry && entry.poster) || g.poster || '')}" alt=""></div>
           <div class="detail-info">
             <span class="detail-kicker">PC · ${esc(primaryGenre(g))}${yearOf(g) !== '—' ? ` · ${esc(yearOf(g))}` : ''}</span>
             <h1 class="detail-title">${esc(displayTitle)}</h1>
@@ -1491,39 +1500,68 @@
     if (bps >= 1e3) return Math.round(bps / 1e3) + ' KB/s';
     return Math.round(bps) + ' B/s';
   }
+  function jobView(job) {
+    const g = BY_ID.get(job.gameId);
+    const title = (g && g.title) || job.title || 'Download';
+    const doneBytes = Number(job.bytesDone || 0);
+    const totalBytes = Number(job.bytesTotal || 0);
+    const speed = Number(job.speedBps || 0);
+    const paused = job.status === 'paused' || job.paused;
+    const pct = Math.max(0, Math.min(100, Number(job.progress) || 0));
+    const eta = !paused && speed > 0 && totalBytes > doneBytes ? Math.ceil((totalBytes - doneBytes) / speed) : null;
+    const etaText = paused ? 'Paused' : eta ? `~${eta >= 60 ? `${Math.floor(eta / 60)}m ${eta % 60}s` : eta + 's'} left` : job.phase === 'downloading' ? 'Measuring speed…' : 'Working…';
+    const statPhase = paused ? 'Paused' : job.phase === 'downloading' ? `<b>${fmtSpeed(speed)}</b>` : `<b>${esc(phaseLabel(job))}</b>`;
+    const sizeText = totalBytes > 0 ? `<span><b>${fmtBytes(doneBytes)}</b> of ${fmtBytes(totalBytes)}</span>` : `<span>${esc(job.message || 'Starting…')}</span>`;
+    const statsHtml = `<span><b>${Math.floor(pct)}%</b></span>${sizeText}<span>${statPhase}</span><span>${etaText}</span>`;
+    return { g, title, poster: (g && g.poster) || '', paused, pct, phase: phaseLabel(job), statsHtml };
+  }
+  function updateDownloadCard(job) {
+    const card = document.querySelector(`[data-job-card="${CSS.escape(job.id)}"]`);
+    if (!card) { render(); return; }
+    const v = jobView(job);
+    const titleEl = card.querySelector('.dl-title');
+    if (titleEl && titleEl.textContent !== v.title) titleEl.textContent = v.title;
+    const phaseEl = card.querySelector('.dl-phase');
+    if (phaseEl && phaseEl.textContent !== v.phase) phaseEl.textContent = v.phase;
+    const bar = card.querySelector('.progress');
+    const fill = card.querySelector('.progress-fill');
+    if (fill) {
+      fill.className = `progress-fill${v.paused ? ' paused' : ''}`;
+      const w = `${v.pct.toFixed(1)}%`;
+      if (fill.style.width !== w) fill.style.width = w;
+    }
+    if (bar) bar.setAttribute('aria-valuenow', String(Math.floor(v.pct)));
+    const stats = card.querySelector('.dl-stats');
+    if (stats && stats.dataset.html !== v.statsHtml) {
+      stats.dataset.html = v.statsHtml;
+      stats.innerHTML = v.statsHtml;
+    }
+    const btn = card.querySelector('[data-action="toggle-job"]');
+    if (btn && btn.dataset.paused !== String(v.paused)) {
+      btn.dataset.paused = String(v.paused);
+      btn.title = v.paused ? 'Resume' : 'Pause';
+      btn.setAttribute('aria-label', v.paused ? 'Resume' : 'Pause');
+      btn.innerHTML = svg(v.paused ? 'play' : 'pause');
+    }
+  }
   function renderDownloads() {
     const jobs = [...state.downloads.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
     const libBytes = totalLibraryBytes();
     const activeHtml = jobs.length ? `<div class="dl-list">${jobs.map(job => {
-      const g = BY_ID.get(job.gameId);
-      const title = (g && g.title) || job.title || 'Download';
-      const doneBytes = Number(job.bytesDone || 0);
-      const totalBytes = Number(job.bytesTotal || 0);
-      const speed = Number(job.speedBps || 0);
-      const paused = job.status === 'paused' || job.paused;
-      const eta = !paused && speed > 0 && totalBytes > doneBytes ? Math.ceil((totalBytes - doneBytes) / speed) : null;
-      const etaText = paused ? 'Paused' : eta ? `~${eta >= 60 ? `${Math.floor(eta / 60)}m ${eta % 60}s` : eta + 's'} left` : job.phase === 'downloading' ? 'Measuring speed…' : 'Working…';
-      const statPhase = paused ? 'Paused' : job.phase === 'downloading' ? `<b>${fmtSpeed(speed)}</b>` : `<b>${esc(phaseLabel(job))}</b>`;
-      const poster = (g && g.poster) || '';
-      const sizeText = totalBytes > 0 ? `<span><b>${fmtBytes(doneBytes)}</b> of ${fmtBytes(totalBytes)}</span>` : `<span>${esc(job.message || 'Starting…')}</span>`;
-      return `<article class="dl-card panel">
-        <div class="dl-poster img-wrap"><span class="img-ph">${esc(initialOf(title))}</span><img class="img-cover" loading="lazy" referrerpolicy="no-referrer" src="${esc(poster)}" alt=""></div>
+      const v = jobView(job);
+      return `<article class="dl-card panel" data-job-card="${esc(job.id)}">
+        <div class="dl-poster img-wrap"><span class="img-ph">${esc(initialOf(v.title))}</span><img class="img-cover" loading="lazy" decoding="async" referrerpolicy="no-referrer" src="${esc(v.poster)}" alt=""></div>
         <div class="dl-main">
           <div class="dl-head">
-            <div class="dl-title">${esc(title)}</div>
+            <div class="dl-title">${esc(v.title)}</div>
             <div class="dl-actions">
-              <button class="dl-action" data-action="toggle-job" data-id="${job.id}" title="${paused ? 'Resume' : 'Pause'}" aria-label="${paused ? 'Resume' : 'Pause'}">${svg(paused ? 'play' : 'pause')}</button>
+              <button class="dl-action" data-action="toggle-job" data-id="${job.id}" data-paused="${v.paused}" title="${v.paused ? 'Resume' : 'Pause'}" aria-label="${v.paused ? 'Resume' : 'Pause'}">${svg(v.paused ? 'play' : 'pause')}</button>
               <button class="dl-action danger" data-action="cancel-job" data-id="${job.id}" title="Cancel" aria-label="Cancel">${svg('x')}</button>
             </div>
           </div>
-          <div class="dl-phase">${esc(phaseLabel(job))}</div>
-          <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(job.progress || 0)}"><i class="progress-fill${paused ? ' paused' : ''}" style="width:${Math.max(0, Math.min(100, job.progress || 0)).toFixed(1)}%"></i></div>
-          <div class="dl-stats">
-            <span><b>${Math.floor(job.progress || 0)}%</b></span>
-            ${sizeText}
-            <span>${statPhase}</span>
-            <span>${etaText}</span>
-          </div>
+          <div class="dl-phase">${esc(v.phase)}</div>
+          <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.floor(v.pct)}"><i class="progress-fill${v.paused ? ' paused' : ''}" style="width:${v.pct.toFixed(1)}%"></i></div>
+          <div class="dl-stats" data-html="${esc(v.statsHtml)}">${v.statsHtml}</div>
         </div>
       </article>`;
     }).join('')}</div>` : `<div class="empty-state panel">
@@ -1600,6 +1638,7 @@
               </div></div>
             </div>
             ${toggleRow('compact', 'Compact density', 'Tighter spacing for smaller windows.')}
+            ${toggleRow('lowPerf', 'Low performance mode', 'Turns off backdrop blur effects for smoother scrolling. Turn off to keep the full glass effects.')}
           </section>
 
           <section class="settings-card panel">
@@ -1644,7 +1683,7 @@
             <div class="settings-head"><span class="settings-icon">${svg('info')}</span><h3 class="settings-title">About</h3></div>
             <div class="about-line"><span>Catalogue</span><b>${fmtNum((DATA.meta && DATA.meta.total) || GAMES.length || 0)} games</b></div>
             <div class="about-line"><span>Data synced</span><b>${esc(syncedLabel)}</b></div>
-            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.6')}</b></div>
+            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.7')}</b></div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:13px 0 6px">
               <button class="btn sm" type="button" data-action="refresh-catalog">${svg('refresh')} Refresh catalogue</button>
               <button class="btn sm danger" type="button" data-action="reset-demo">${svg('trash')} Reset preferences</button>
@@ -1973,7 +2012,7 @@
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.2.6';
+    state.version = bootInfo.version || '0.2.7';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({
