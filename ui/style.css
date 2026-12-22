@@ -711,7 +711,6 @@ html[data-compact="true"] .lib-card, html[data-compact="true"] .continue-card { 
 .btn.stop-btn:hover { background: #bf3636; }
 .btn.danger-solid { background: #d64545; border-color: transparent; color: #fff; }
 .btn.danger-solid:hover { background: #bf3636; }
-.lib-action[data-action="uninstall"]:hover { background: rgba(214, 69, 69, .4); }
 
 /* ---------- custom games & per-game settings ---------- */
 .game-modal { width: min(540px, calc(100vw - 36px)); max-height: calc(100vh - 52px); overflow-y: auto; }
@@ -723,7 +722,24 @@ html[data-compact="true"] .lib-card, html[data-compact="true"] .continue-card { 
 .game-modal .input-row .field { width: auto; flex: 1; }
 .game-modal .input-row .btn { flex: none; }
 .game-modal .auth-actions { margin-top: 16px; }
+.game-modal-actions { justify-content: space-between; align-items: center; }
+.game-modal-actions .btn { padding: 0 13px; }
+.game-modal-actions-left,
+.game-modal-actions-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.game-modal-actions .btn.danger { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: var(--accent-soft); }
+.game-modal-actions .btn.danger:hover { background: var(--accent); color: #fff; border-color: transparent; }
 .editor-hint { margin: 0; font-size: 11px; color: var(--muted); }
+.hidden-list { display: flex; flex-direction: column; gap: 8px; max-height: 320px; overflow-y: auto; margin-bottom: 4px; }
+.hidden-row { display: flex; align-items: center; gap: 11px; padding: 8px 10px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); }
+.hidden-thumb { width: 38px; height: 50px; border-radius: 8px; flex: none; }
+.hidden-thumb .img-ph { font-size: 14px; }
+.hidden-info { flex: 1; min-width: 0; }
+.hidden-info strong { display: block; font-size: 12.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hidden-info small { display: block; margin-top: 2px; font-size: 10.5px; color: var(--muted); }
+.hidden-row .btn { flex: none; }
+.hidden-empty { display: flex; align-items: center; gap: 8px; padding: 14px; border-radius: 12px; background: var(--surface-2); border: 1px dashed var(--line-strong); color: var(--muted); font-size: 12px; line-height: 1.5; }
+.hidden-empty .ico { color: var(--green); }
+.hidden-empty strong { color: var(--ink-2); font-weight: 600; }
 .editor-preview { height: 132px; border-radius: 13px; overflow: hidden; background: var(--surface-2); border: 1px dashed var(--line-strong); display: grid; place-items: center; text-align: center; padding: 12px; color: var(--muted); font-size: 11.5px; }
 .editor-preview.has-image { padding: 0; border-style: solid; background: #111; }
 .editor-preview img { width: 100%; height: 100%; object-fit: cover; display: block; }

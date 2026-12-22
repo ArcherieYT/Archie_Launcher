@@ -117,7 +117,9 @@
     alert: '<circle cx="12" cy="12" r="9.5"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>',
     image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="1.6"/><path d="m21 15-5-5L5 21"/>',
     sliders: '<line x1="4" x2="20" y1="6" y2="6"/><circle cx="9" cy="6" r="2.1"/><line x1="4" x2="20" y1="12" y2="12"/><circle cx="15" cy="12" r="2.1"/><line x1="4" x2="20" y1="18" y2="18"/><circle cx="8" cy="18" r="2.1"/>',
-    database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>'
+    database: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/>',
+    eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/>'
   };
   function iconInner(name) {
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.info}</svg>`;
@@ -140,6 +142,8 @@
     ankerRaw: [],
     steamRaw: [],
     customRaw: [],
+    hiddenRaw: [],
+    hidden: [],
     library: { root: '', ready: false, configured: false },
     pendingInstall: null,
     gameEditor: null,
@@ -157,7 +161,7 @@
     pendingUninstall: null,
     syncing: false,
     updateProgressHandler: null,
-    version: '0.2.8'
+    version: '0.2.9'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -206,17 +210,24 @@
       const bg = resolveMediaUrl(c.background || '');
       return Object.assign({}, c, { source: 'custom', bytes: 0, poster: bg, cover: bg, catalog_id: null });
     });
+    const hidden = (state.hiddenRaw || []).map(h => {
+      const bg = resolveMediaUrl(h.background || '');
+      return Object.assign({}, h, { poster: h.poster || bg || null, cover: h.cover || bg || null });
+    });
     state.installed = anker.concat(steam, custom);
+    state.hidden = hidden;
   }
   function loadLibraryPayload(payload) {
     if (Array.isArray(payload)) {
       state.ankerRaw = payload;
       state.steamRaw = [];
       state.customRaw = [];
+      state.hiddenRaw = [];
     } else if (payload && typeof payload === 'object') {
       state.ankerRaw = Array.isArray(payload.anker) ? payload.anker : (Array.isArray(payload.installed) ? payload.installed : state.ankerRaw);
       state.steamRaw = Array.isArray(payload.steam) ? payload.steam : state.steamRaw;
       state.customRaw = Array.isArray(payload.custom) ? payload.custom : state.customRaw;
+      state.hiddenRaw = Array.isArray(payload.hidden) ? payload.hidden : state.hiddenRaw;
       const root = payload.library_root !== undefined ? (payload.library_root || '') : (state.settings.installPath || '');
       state.library = { root, ready: !!payload.library_ready, configured: !!root };
       if (payload.library_root !== undefined) state.settings.installPath = root;
@@ -228,7 +239,8 @@
   const librarySignature = payload => JSON.stringify([
     (payload.anker || []).map(e => [e.id, e.installed_at]),
     (payload.steam || []).map(e => [e.steam_app_id, e.installed_at]),
-    (payload.custom || []).map(e => e.custom_id)
+    (payload.custom || []).map(e => e.custom_id),
+    (payload.hidden || []).map(e => e.hidden_key)
   ]);
   async function refreshLibrary() {
     try {
@@ -511,6 +523,16 @@
   function startInstall(game) {
     if (!game) return;
     if (isInstalled(game.id)) { toast(`${game.title} is already in your library`, 'info'); return; }
+    const hiddenMatch = (state.hidden || []).find(h => h.hidden_key === `a:${game.id}`);
+    if (hiddenMatch) {
+      invoke('unhide_game', { key: hiddenMatch.hidden_key }).then(async () => {
+        await refreshLibrary();
+        updateChrome();
+        render();
+        toast(`${game.title} is back in your library`, 'eye');
+      }).catch(err => toast(errMsg(err), 'alert', 5500));
+      return;
+    }
     const existing = getActiveJobForGame(game.id);
     if (existing) { navigate('#/downloads'); return; }
     if (!state.library.ready) {
@@ -623,15 +645,16 @@
     const title = entry.title || (BY_ID.get(entry.id) && BY_ID.get(entry.id).title) || 'this game';
     const isSteam = entry.source === 'steam';
     const isCustom = entry.source === 'custom';
+    const cancelAction = state.gameEditor ? 'cancel-uninstall' : 'close-modal';
     const body = isSteam
-      ? `<div class="auth-head"><span class="auth-icon">${svg('trash')}</span><h3>Uninstall ${esc(title)}?</h3><p>Steam manages this game's files. Archie will open Steam's uninstall dialog — confirm there to remove it.</p></div>
-         <div class="auth-actions"><button class="btn" data-action="close-modal">Cancel</button><button class="btn danger-solid" data-action="confirm-uninstall">Uninstall via Steam</button></div>`
+      ? `<div class="auth-head"><span class="auth-icon">${svg('trash')}</span><h3>Delete ${esc(title)}?</h3><p>Steam manages this game's files. Archie will open Steam's uninstall dialog — confirm there to remove it.</p></div>
+         <div class="auth-actions"><button class="btn" data-action="${cancelAction}">Cancel</button><button class="btn danger-solid" data-action="confirm-uninstall">Uninstall via Steam</button></div>`
       : isCustom
-      ? `<div class="auth-head"><span class="auth-icon">${svg('trash')}</span><h3>Remove ${esc(title)}?</h3><p>This removes the game from your Archie library. The game files where it's installed are left untouched.</p></div>
-         <div class="auth-actions"><button class="btn" data-action="close-modal">Cancel</button><button class="btn danger-solid" data-action="confirm-uninstall">Remove</button></div>`
-      : `<div class="auth-head"><span class="auth-icon">${svg('trash')}</span><h3>Uninstall ${esc(title)}?</h3><p>This deletes the game files in <strong>${esc(entry.root || '')}</strong>. This can't be undone.</p></div>
-         <div class="auth-actions"><button class="btn" data-action="close-modal">Cancel</button><button class="btn danger-solid" data-action="confirm-uninstall">Uninstall</button></div>`;
-    $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="modal-card auth-card" role="dialog" aria-modal="true" aria-label="Uninstall game"><button class="modal-x" data-action="close-modal" aria-label="Close">${iconInner('x')}</button>${body}</div></div>`;
+      ? `<div class="auth-head"><span class="auth-icon">${svg('trash')}</span><h3>Delete ${esc(title)}?</h3><p>This removes the custom game from Archie. The game files where it's installed are left untouched.</p></div>
+         <div class="auth-actions"><button class="btn" data-action="${cancelAction}">Cancel</button><button class="btn danger-solid" data-action="confirm-uninstall">Delete game</button></div>`
+      : `<div class="auth-head"><span class="auth-icon">${svg('trash')}</span><h3>Delete ${esc(title)}?</h3><p>This deletes the game files in <strong>${esc(entry.root || '')}</strong>. This can't be undone.</p></div>
+         <div class="auth-actions"><button class="btn" data-action="${cancelAction}">Cancel</button><button class="btn danger-solid" data-action="confirm-uninstall">Delete game</button></div>`;
+    $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="modal-card auth-card" role="dialog" aria-modal="true" aria-label="Delete game"><button class="modal-x" data-action="close-modal" aria-label="Close">${iconInner('x')}</button>${body}</div></div>`;
   }
   async function confirmUninstall() {
     const entry = state.pendingUninstall;
@@ -646,13 +669,71 @@
       await invoke('uninstall_game', args);
       closeModal();
       if (entry.source === 'steam') toast(`Opened Steam's uninstall dialog for ${title}`, 'trash', 4500);
-      else if (entry.source === 'custom') toast(`Removed ${title} from your library`, 'trash', 3500);
-      else toast(`Uninstalled ${title}`, 'trash', 3500);
+      else if (entry.source === 'custom') toast(`Deleted ${title}`, 'trash', 3500);
+      else toast(`Deleted ${title}`, 'trash', 3500);
       await refreshLibrary();
       render();
     } catch (err) {
       closeModal();
       toast(errMsg(err), 'alert', 6000);
+    }
+  }
+  function gameInvokeArgs(entry) {
+    return {
+      gameId: entry.source === 'archie' ? Number(entry.id) : null,
+      steamAppId: entry.source === 'steam' ? String(entry.steam_app_id || '') : null,
+      customId: entry.source === 'custom' ? entry.custom_id : null
+    };
+  }
+  async function removeGameFromView() {
+    const ed = state.gameEditor;
+    if (!ed) return;
+    const entry = installedEntry(Number(ed.id)) || ed;
+    const title = entry.title || ed.title || 'Game';
+    try {
+      await invoke('hide_game', Object.assign({ source: ed.source }, gameInvokeArgs(entry)));
+      closeModal();
+      await refreshLibrary();
+      updateChrome();
+      render();
+      toast(`Removed ${title} from view — restore it in Settings → Library`, 'eyeOff', 4200);
+    } catch (err) {
+      showEditorError(errMsg(err));
+    }
+  }
+  function openHiddenGamesModal() {
+    const items = state.hidden || [];
+    const rows = items.map(h => {
+      const title = h.title || 'Unknown game';
+      const source = h.source === 'steam' ? 'Steam' : h.source === 'custom' ? 'Custom' : 'AnkerGames';
+      const poster = h.poster || h.cover || '';
+      return `<div class="hidden-row">
+        <div class="hidden-thumb img-wrap"><span class="img-ph">${esc(initialOf(title))}</span>${poster ? `<img class="img-cover" loading="lazy" decoding="async" referrerpolicy="no-referrer" src="${esc(poster)}" alt="">` : ''}</div>
+        <div class="hidden-info"><strong>${esc(title)}</strong><small>${esc(source)}</small></div>
+        <button class="btn sm" type="button" data-action="unhide-game" data-key="${esc(h.hidden_key || '')}">${svg('eye')} Show</button>
+      </div>`;
+    }).join('');
+    const body = items.length
+      ? `<div class="hidden-list">${rows}</div>`
+      : `<div class="hidden-empty">${svg('checkCircle')} No hidden games. Use <strong>Remove from view</strong> in a game's settings to hide it.</div>`;
+    $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="modal-card auth-card hidden-games-modal" role="dialog" aria-modal="true" aria-label="Hidden games"><button class="modal-x" data-action="close-modal" aria-label="Close">${iconInner('x')}</button>
+      <div class="auth-head"><span class="auth-icon">${svg('eyeOff')}</span><h3>Hidden games</h3><p>These games are removed from your library and skipped when Archie rescans. Showing one puts it back in your library.</p></div>
+      ${body}
+      <div class="auth-actions" style="margin-top:16px"><button class="btn primary" type="button" data-action="close-modal">Done</button></div>
+    </div></div>`;
+  }
+  async function unhideGame(key) {
+    const item = (state.hidden || []).find(h => h.hidden_key === key);
+    const title = (item && item.title) || 'Game';
+    try {
+      await invoke('unhide_game', { key });
+      await refreshLibrary();
+      updateChrome();
+      if (state.route.name === 'settings') render();
+      openHiddenGamesModal();
+      toast(`Showing ${title} in your library`, 'eye', 3000);
+    } catch (err) {
+      toast(errMsg(err), 'alert', 5500);
     }
   }
   async function patchLauncher() {
@@ -869,9 +950,15 @@
         </div>
       </div>
       <div class="inst-error" id="editorError" hidden></div>
-      <div class="auth-actions">
-        <button class="btn" type="button" data-action="close-modal">Cancel</button>
-        <button class="btn primary" type="button" data-action="save-game-settings" id="saveGameBtn">${adding ? 'Add game' : 'Save changes'}</button>
+      <div class="auth-actions game-modal-actions">
+        ${adding ? '' : `<div class="game-modal-actions-left">
+          <button class="btn danger" type="button" data-action="delete-game">${svg('trash')} Delete game</button>
+          <button class="btn" type="button" data-action="remove-from-view" title="Hide from your library and future rescans">${svg('eyeOff')} Remove from view</button>
+        </div>`}
+        <div class="game-modal-actions-right">
+          <button class="btn" type="button" data-action="close-modal">Cancel</button>
+          <button class="btn primary" type="button" data-action="save-game-settings" id="saveGameBtn">${adding ? 'Add game' : 'Save changes'}</button>
+        </div>
       </div>`;
     $modal.innerHTML = `<div class="modal-back" data-action="close-modal"><div class="modal-card auth-card game-modal" role="dialog" aria-modal="true" aria-label="Game settings"><button class="modal-x" data-action="close-modal" aria-label="Close">${iconInner('x')}</button>${body}</div></div>`;
   }
@@ -1337,7 +1424,6 @@
               ${detailPrimaryBtn(g)}
               ${installed ? `<button class="btn glass lg icon-only" data-action="open-folder" data-id="${g.id}" title="Open game folder" aria-label="Open game folder">${svg('folder')}</button>` : ''}
               ${installed ? `<button class="btn glass lg icon-only" data-action="game-settings" data-id="${g.id}" title="Game settings" aria-label="Game settings">${svg('settings')}</button>` : ''}
-              ${installed ? `<button class="btn glass lg icon-only" data-action="uninstall" data-id="${g.id}" title="Uninstall" aria-label="Uninstall">${svg('trash')}</button>` : ''}
             </div>
           </div>
         </div>
@@ -1409,7 +1495,6 @@
       const badge = isCustom ? '<span class="lib-badge">Custom</span>'
         : isSteam ? '<span class="lib-badge">Steam</span>'
         : '<span class="lib-badge accent">AnkerGames</span>';
-      const removeTitle = isCustom ? 'Remove from library' : isSteam ? 'Uninstall via Steam' : 'Uninstall';
       return `<article class="lib-card" ${openAttr} aria-label="${esc(title)}">
         <span class="img-ph">${esc(initialOf(title))}</span>
         ${poster ? `<img class="lib-bg" loading="lazy" decoding="async" referrerpolicy="no-referrer" src="${esc(poster)}" alt="">` : ''}
@@ -1421,7 +1506,6 @@
         <div class="lib-bottom">
           <div class="lib-info"><div class="lib-title">${esc(title)}</div><div class="lib-sub">${esc(sub)}</div></div>
           <div class="lib-actions">
-            <button class="lib-action" data-action="uninstall" data-id="${e.id}" title="${removeTitle}" aria-label="${removeTitle} ${esc(title)}">${svg('trash')}</button>
             <button class="lib-action" data-action="open-folder" data-id="${e.id}" title="Open folder" aria-label="Open folder">${svg('folder')}</button>
             <button class="lib-action" data-action="game-settings" data-id="${e.id}" title="Game settings" aria-label="Game settings for ${esc(title)}">${svg('settings')}</button>
             ${playBtn}
@@ -1626,6 +1710,7 @@
   function renderSettings() {
     const s = state.settings;
     const steamCount = (state.steamRaw || []).length;
+    const hiddenCount = (state.hidden || []).length;
     return `<div class="page settings-page">
       <div class="settings-cols">
         <div class="settings-col">
@@ -1648,6 +1733,10 @@
               <div class="set-control"><div class="input-row"><input class="field" value="${esc(s.installPath || '')}" placeholder="No folder selected" aria-label="Games folder" readonly><button class="btn sm" type="button" data-action="pick-folder">${s.installPath ? 'Change' : 'Choose'}</button></div></div>
             </div>
             ${toggleRow('scanSteam', 'Scan Steam library', `Detect installed Steam games and launch them through Steam. ${steamCount ? steamCount + ' found.' : 'None found yet.'}`)}
+            <div class="set-row">
+              <div class="set-copy"><strong>Hidden games</strong><p>${hiddenCount ? `${hiddenCount} game${hiddenCount === 1 ? '' : 's'} removed from view. They stay hidden after a rescan until you show them again.` : 'Games removed from view are hidden from your library and skipped by future rescans.'}</p></div>
+              <div class="set-control"><button class="btn sm" type="button" data-action="manage-hidden"${hiddenCount ? '' : ' disabled'}>${svg('eyeOff')} ${hiddenCount ? `Manage (${hiddenCount})` : 'None hidden'}</button></div>
+            </div>
           </section>
 
           <section class="settings-card panel">
@@ -1683,7 +1772,7 @@
             <div class="settings-head"><span class="settings-icon">${svg('info')}</span><h3 class="settings-title">About</h3></div>
             <div class="about-line"><span>Catalogue</span><b>${fmtNum((DATA.meta && DATA.meta.total) || GAMES.length || 0)} games</b></div>
             <div class="about-line"><span>Data synced</span><b>${esc(syncedLabel)}</b></div>
-            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.8')}</b></div>
+            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.9')}</b></div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:13px 0 6px">
               <button class="btn sm" type="button" data-action="refresh-catalog">${svg('refresh')} Refresh catalogue</button>
               <button class="btn sm danger" type="button" data-action="reset-demo">${svg('trash')} Reset preferences</button>
@@ -1841,8 +1930,22 @@
       case 'install': { const g = BY_ID.get(Number(id)); if (g) startInstall(g); break; }
       case 'play': playGame(Number(id)); break;
       case 'stop': stopGame(Number(id)); break;
-      case 'uninstall': openUninstallModal(installedEntry(Number(id))); break;
+      case 'delete-game': {
+        const ed = state.gameEditor;
+        const entry = ed ? installedEntry(Number(ed.id)) : null;
+        if (entry) openUninstallModal(entry);
+        break;
+      }
+      case 'remove-from-view': removeGameFromView(); break;
+      case 'cancel-uninstall': {
+        state.pendingUninstall = null;
+        if (state.gameEditor) renderGameSettingsModal();
+        else closeModal();
+        break;
+      }
       case 'confirm-uninstall': confirmUninstall(); break;
+      case 'manage-hidden': openHiddenGamesModal(); break;
+      case 'unhide-game': unhideGame(el.dataset.key || ''); break;
       case 'add-custom-game': openGameSettings(null); break;
       case 'game-settings': openGameSettings(installedEntry(Number(id))); break;
       case 'choose-executable': chooseExecutable(); break;
@@ -2012,13 +2115,14 @@
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.2.8';
+    state.version = bootInfo.version || '0.2.9';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({
       anker: bootInfo.installed || [],
       steam: bootInfo.steam || [],
       custom: bootInfo.custom || [],
+      hidden: bootInfo.hidden || [],
       library_root: bootInfo.library_root || '',
       library_ready: !!bootInfo.library_ready
     });

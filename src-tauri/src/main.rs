@@ -5,6 +5,7 @@ mod config;
 mod custom;
 mod download;
 mod extract;
+mod hidden;
 mod installer;
 mod library;
 mod state;
@@ -58,13 +59,51 @@ fn library_payload(state: &AppState) -> Value {
     };
     custom::apply_overrides(&mut installed, &mut steam);
     let custom_list = custom::custom_games_json(&custom_games, &playtimes);
+    let hidden_keys = hidden::load_hidden_set();
+    let mut hidden_items: Vec<Value> = Vec::new();
+    let (installed, mut hidden_anker) = split_hidden(installed, &hidden_keys, |v| {
+        v.get("id").and_then(Value::as_u64).map(|id| format!("a:{id}"))
+    });
+    let (steam, mut hidden_steam) = split_hidden(steam, &hidden_keys, |v| {
+        v.get("steam_app_id")
+            .and_then(|x| x.as_str().map(String::from).or_else(|| x.as_u64().map(|n| n.to_string())))
+            .filter(|s| !s.is_empty())
+            .map(|appid| format!("s:{appid}"))
+    });
+    let (custom_list, mut hidden_custom) = split_hidden(custom_list, &hidden_keys, |v| {
+        v.get("custom_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|cid| format!("c:{cid}"))
+    });
+    hidden_items.append(&mut hidden_anker);
+    hidden_items.append(&mut hidden_steam);
+    hidden_items.append(&mut hidden_custom);
     json!({
         "anker": installed,
         "steam": steam,
         "custom": custom_list,
+        "hidden": hidden_items,
         "library_root": configured.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
         "library_ready": ready.is_some(),
     })
+}
+
+/// Splits library entries into visible and hidden lists, tagging hidden entries with the key
+/// needed to restore them later.
+fn split_hidden(items: Vec<Value>, hidden: &std::collections::HashSet<String>, key_of: impl Fn(&Value) -> Option<String>) -> (Vec<Value>, Vec<Value>) {
+    let mut visible = Vec::new();
+    let mut hidden_out = Vec::new();
+    for mut item in items {
+        let key = key_of(&item);
+        let is_hidden = key.as_deref().map(|k| hidden.contains(k)).unwrap_or(false);
+        if is_hidden {
+            if let (Some(obj), Some(k)) = (item.as_object_mut(), key) {
+                obj.insert("hidden_key".to_string(), Value::String(k));
+            }
+            hidden_out.push(item);
+        } else {
+            visible.push(item);
+        }
+    }
+    (visible, hidden_out)
 }
 
 #[tauri::command]
@@ -129,6 +168,7 @@ fn uninstall_game(state: State<'_, AppState>, game_id: Option<u32>, steam_app_id
             }
         }
         let title = custom::remove_custom(&cid)?;
+        let _ = hidden::unhide_key(&format!("c:{cid}"));
         return Ok(format!("Removed {title} from your library"));
     }
     if let Some(appid) = steam_app_id.filter(|s| !s.is_empty()) {
@@ -137,6 +177,7 @@ fn uninstall_game(state: State<'_, AppState>, game_id: Option<u32>, steam_app_id
     }
     let game_id = game_id.ok_or_else(|| "That game couldn't be identified.".to_string())?;
     let title = library::uninstall_anker(&state, game_id)?;
+    let _ = hidden::unhide_key(&format!("a:{game_id}"));
     Ok(format!("Uninstalled {title}"))
 }
 
@@ -152,6 +193,7 @@ fn get_bootstrap(state: State<'_, AppState>) -> Value {
         "installed": lib.get("anker").cloned().unwrap_or_else(|| json!([])),
         "steam": lib.get("steam").cloned().unwrap_or_else(|| json!([])),
         "custom": lib.get("custom").cloned().unwrap_or_else(|| json!([])),
+        "hidden": lib.get("hidden").cloned().unwrap_or_else(|| json!([])),
         "library_root": lib.get("library_root").cloned().unwrap_or_else(|| json!("")),
         "library_ready": lib.get("library_ready").cloned().unwrap_or(json!(false)),
         "signed_in": session.is_some(),
@@ -185,6 +227,17 @@ fn save_settings(state: State<'_, AppState>, settings: Value) -> Result<(), Stri
 #[tauri::command]
 fn get_library(state: State<'_, AppState>) -> Value {
     library_payload(&state)
+}
+
+#[tauri::command]
+fn hide_game(source: String, game_id: Option<u32>, steam_app_id: Option<String>, custom_id: Option<String>) -> Result<(), String> {
+    let key = hidden::make_key(&source, game_id, steam_app_id.as_deref(), custom_id.as_deref())?;
+    hidden::hide_key(&key)
+}
+
+#[tauri::command]
+fn unhide_game(key: String) -> Result<(), String> {
+    hidden::unhide_key(&key)
 }
 
 #[tauri::command]
@@ -431,6 +484,8 @@ fn open_folder(state: State<'_, AppState>, game_id: Option<u32>, steam_app_id: O
 
 #[tauri::command]
 async fn start_download(app: AppHandle, state: State<'_, AppState>, game_id: u32) -> Result<String, String> {
+    // Reinstalling a previously hidden game should bring it back into the library.
+    let _ = hidden::unhide_key(&format!("a:{game_id}"));
     if !extract::is_seven_zip_installed() {
         let title = api::get_game_detail(&state, game_id)
             .await
@@ -797,6 +852,8 @@ fn main() {
             get_game_detail,
             save_settings,
             get_library,
+            hide_game,
+            unhide_game,
             start_pairing,
             poll_pairing,
             sign_out,
