@@ -21,6 +21,9 @@ pub struct DownloadJob {
     pub cancelled: AtomicBool,
     pub bytes_done: AtomicU64,
     pub bytes_total: AtomicU64,
+    /// Message + expiry for a transient download-host retry (shown instead of the normal
+    /// "Downloading archive" phase while workers are backing off).
+    pub retry_hint: Mutex<Option<(String, Instant)>>,
 }
 
 #[derive(Clone)]
@@ -39,6 +42,7 @@ impl AppState {
         let http = Client::builder()
             .user_agent("AnkerLauncher/0.1.39")
             .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(8)
             .build()
             .expect("failed to build HTTP client");

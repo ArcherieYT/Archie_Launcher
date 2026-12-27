@@ -161,7 +161,7 @@
     pendingUninstall: null,
     syncing: false,
     updateProgressHandler: null,
-    version: '0.2.9'
+    version: '0.2.10'
   };
   const entryKey = e => e.source === 'steam' ? ('s:' + e.steam_app_id) : e.source === 'custom' ? ('c:' + e.custom_id) : ('a:' + e.id);
   const isEntryRunning = e => !!e && state.running.has(entryKey(e));
@@ -1772,7 +1772,7 @@
             <div class="settings-head"><span class="settings-icon">${svg('info')}</span><h3 class="settings-title">About</h3></div>
             <div class="about-line"><span>Catalogue</span><b>${fmtNum((DATA.meta && DATA.meta.total) || GAMES.length || 0)} games</b></div>
             <div class="about-line"><span>Data synced</span><b>${esc(syncedLabel)}</b></div>
-            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.9')}</b></div>
+            <div class="about-line"><span>Version</span><b>Archie Launcher v${esc(state.version || '0.2.10')}</b></div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:13px 0 6px">
               <button class="btn sm" type="button" data-action="refresh-catalog">${svg('refresh')} Refresh catalogue</button>
               <button class="btn sm danger" type="button" data-action="reset-demo">${svg('trash')} Reset preferences</button>
@@ -2115,7 +2115,7 @@
   /* ---------------- boot ---------------- */
   async function boot() {
     const bootInfo = ARCHIE.boot || await invoke('get_bootstrap');
-    state.version = bootInfo.version || '0.2.9';
+    state.version = bootInfo.version || '0.2.10';
     state.settings = Object.assign({}, DEFAULT_SETTINGS, bootInfo.settings || {});
     state.auth = { signedIn: !!bootInfo.signed_in, deviceName: bootInfo.device_name || '', expiresAt: bootInfo.expires_at || '' };
     loadLibraryPayload({

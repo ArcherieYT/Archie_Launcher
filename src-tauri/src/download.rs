@@ -9,7 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,6 +17,11 @@ use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 const UA: &str = "AnkerLauncher/0.1.39";
+/// How many times a single connection retries a transient failure (5xx, 429, dropped socket,
+/// stalled read) before giving up and letting the job-level fallback take over.
+const MAX_TRANSIENT_ATTEMPTS: u32 = 6;
+/// Upper bound on full restart/fallback attempts for one download job.
+const MAX_JOB_RECOVERIES: u32 = 8;
 
 #[derive(Serialize, Clone)]
 struct ProgressEvent {
@@ -41,6 +46,96 @@ impl From<String> for JobError {
     fn from(s: String) -> Self {
         JobError::Message(s)
     }
+}
+
+/// Outcome of a range/stream worker. Transient host errors are retried inside the worker;
+/// anything that comes back out here needs a job-level reaction (fresh link, single connection,
+/// or a non-range stream).
+#[derive(Debug)]
+enum RangeError {
+    Cancelled,
+    LinkExpired(u16),
+    RangeIgnored,
+    Transient(String),
+    Fatal(String),
+}
+
+fn is_transient_status(code: u16) -> bool {
+    code == 408 || code == 425 || code == 429 || (500..=599).contains(&code)
+}
+
+fn is_expired_status(code: u16) -> bool {
+    matches!(code, 401 | 403 | 404 | 410)
+}
+
+fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    let raw = resp.headers().get("retry-after")?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs.min(30)))
+}
+
+/// Exponential backoff (0.7s, 1.4s, 2.8s, … up to 15s), honouring a server Retry-After.
+fn retry_delay(failures: u32, retry_after: Option<Duration>) -> Duration {
+    let base_ms = 700u64.saturating_mul(1u64 << failures.saturating_sub(1).min(5));
+    let backoff = Duration::from_millis(base_ms).min(Duration::from_secs(15));
+    let retry = retry_after.unwrap_or(Duration::ZERO).min(Duration::from_secs(30));
+    backoff.max(retry)
+}
+
+fn set_retry_hint(job: &DownloadJob, message: String, delay: Duration) {
+    *job.retry_hint.lock().unwrap() = Some((message, Instant::now() + delay + Duration::from_millis(400)));
+}
+
+fn retry_hint(job: &DownloadJob) -> Option<String> {
+    let guard = job.retry_hint.lock().unwrap();
+    match guard.as_ref() {
+        Some((msg, until)) if Instant::now() < *until => Some(msg.clone()),
+        _ => None,
+    }
+}
+
+async fn wait_while_paused(job: &DownloadJob) -> Result<(), RangeError> {
+    loop {
+        if job.cancelled.load(Ordering::Relaxed) {
+            return Err(RangeError::Cancelled);
+        }
+        if job.paused.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+async fn wait_retry(job: &DownloadJob, delay: Duration) -> Result<(), RangeError> {
+    let deadline = Instant::now() + delay;
+    loop {
+        if job.cancelled.load(Ordering::Relaxed) {
+            return Err(RangeError::Cancelled);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(150))).await;
+    }
+}
+
+fn emit_progress(app: &AppHandle, job: &DownloadJob, downloaded: &AtomicU64, total: u64, speed: f64) {
+    let done = downloaded.load(Ordering::Relaxed);
+    let paused = job.paused.load(Ordering::Relaxed);
+    let pct = if total > 0 { (done as f64 / total as f64 * 100.0).min(100.0) } else { 0.0 };
+    if let Some(msg) = retry_hint(job) {
+        emit(app, job, "retrying", done, total, 0.0, pct, paused, Some(msg));
+    } else {
+        emit(app, job, "downloading", done, total, if paused { 0.0 } else { speed }, pct, paused, None);
+    }
+}
+
+fn content_range_start(value: &str) -> Option<u64> {
+    let v = value.trim();
+    let rest = v.strip_prefix("bytes ").or_else(|| v.strip_prefix("BYTES "))?;
+    rest.split('-').next()?.trim().parse::<u64>().ok()
 }
 
 fn emit(app: &AppHandle, job: &DownloadJob, phase: &str, done: u64, total: u64, speed: f64, progress: f64, paused: bool, message: Option<String>) {
@@ -83,6 +178,7 @@ pub fn spawn_download(app: AppHandle, state: AppState, game_id: u32) -> Result<S
         cancelled: AtomicBool::new(false),
         bytes_done: AtomicU64::new(0),
         bytes_total: AtomicU64::new(0),
+        retry_hint: Mutex::new(None),
     });
     jobs.insert(id.clone(), job.clone());
     drop(jobs);
@@ -162,18 +258,76 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
         });
 
     // Probe the tunnel URL to discover the file name, total size and range support.
-    let probe = state
-        .http
-        .get(&url)
-        .header("Range", "bytes=0-0")
-        .header("User-Agent", UA)
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await
-        .map_err(|e| format!("Could not reach the download host: {e}"))?;
+    // A 5xx/429 here is usually the file host being busy, so retry briefly instead of failing.
+    let mut probe = None;
+    let mut last_probe_error = String::new();
+    for attempt in 0..4u32 {
+        match state
+            .http
+            .get(&url)
+            .header("Range", "bytes=0-0")
+            .header("User-Agent", UA)
+            .header("Accept-Encoding", "identity")
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if is_transient_status(code) && attempt < 3 {
+                    last_probe_error = format!("HTTP {code}");
+                    let delay = retry_delay(attempt + 1, parse_retry_after(&resp));
+                    emit(
+                        app,
+                        job,
+                        "retrying",
+                        0,
+                        0,
+                        0.0,
+                        0.0,
+                        false,
+                        Some(format!("Download host is busy (HTTP {code}) — retrying in {}s…", delay.as_secs().max(1))),
+                    );
+                    drop(resp);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                probe = Some(resp);
+                break;
+            }
+            Err(e) => {
+                last_probe_error = e.to_string();
+                if attempt < 3 {
+                    let delay = retry_delay(attempt + 1, None);
+                    emit(
+                        app,
+                        job,
+                        "retrying",
+                        0,
+                        0,
+                        0.0,
+                        0.0,
+                        false,
+                        Some(format!("Download host connection failed — retrying in {}s…", delay.as_secs().max(1))),
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+        }
+    }
+    let probe = probe.ok_or_else(|| {
+        JobError::Message(format!("Could not reach the download host ({last_probe_error}). Try again shortly."))
+    })?;
     let probe_status = probe.status();
     if !(probe_status.is_success() || probe_status.as_u16() == 206) {
-        return Err(JobError::Message(format!("The download host refused the file (HTTP {}).", probe_status.as_u16())));
+        let code = probe_status.as_u16();
+        let msg = if is_transient_status(code) {
+            format!("The download host is temporarily unavailable (HTTP {code}). Try again in a moment.")
+        } else {
+            format!("The download host refused the file (HTTP {code}).")
+        };
+        return Err(JobError::Message(msg));
     }
     let range_supported = probe_status.as_u16() == 206;
     let total = probe
@@ -190,7 +344,8 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
         .and_then(|h| h.to_str().ok())
         .and_then(parse_filename)
         .unwrap_or_else(|| format!("{}.zip", sanitize_filename(&slug)));
-    let _ = probe.bytes().await;
+    // Never read the probe body: if Range was ignored it would be the entire archive.
+    drop(probe);
     if total == 0 {
         return Err(JobError::Message("The download host did not report a file size. Try again shortly.".to_string()));
     }
@@ -218,96 +373,183 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
     let downloaded = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
 
-    if range_supported && connections > 1 {
-        let mut handles = Vec::new();
-        let chunk = (total + connections as u64 - 1) / connections as u64;
-        for i in 0..connections {
-            let start = i as u64 * chunk;
-            if start >= total {
-                break;
-            }
-            let end = (start + chunk).min(total) - 1;
-            let client = state.http.clone();
-            let url_c = url.clone();
-            let part_c = part_path.clone();
-            let dl = downloaded.clone();
-            let job_c = Arc::clone(job);
-            handles.push(tokio::spawn(async move {
-                download_range(&client, &url_c, &part_c, start, end, dl, job_c).await
-            }));
+    let mut active_url = url.clone();
+    let mut range_supported = range_supported;
+    let mut active_connections = if range_supported { connections.max(1) } else { 1 };
+    let mut force_single = !range_supported;
+    let mut reauth_used = 0u32;
+    let mut recoveries = 0u32;
+
+    let download_result: Result<(), JobError> = loop {
+        if job.cancelled.load(Ordering::Relaxed) {
+            break Err(JobError::Cancelled);
         }
-        let all = async move {
-            let mut first_err: Option<String> = None;
-            for h in handles {
-                match h.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(format!("Download task failed: {e}"));
-                        }
-                    }
+        // Each fresh attempt rewrites the .part file from byte 0. Transient host errors are
+        // retried inside the workers (resuming from the current byte) and never get here.
+        downloaded.store(0, Ordering::Relaxed);
+        job.bytes_done.store(0, Ordering::Relaxed);
+        {
+            let f = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .await
+                .map_err(|e| JobError::Message(format!("Could not prepare the download file: {e}")))?;
+            f.set_len(total)
+                .await
+                .map_err(|e| JobError::Message(format!("Could not reserve disk space for the download: {e}")))?;
+        }
+
+        let attempt = if range_supported && !force_single && active_connections > 1 {
+            let chunk = (total + active_connections as u64 - 1) / active_connections as u64;
+            let mut segments = Vec::new();
+            for i in 0..active_connections {
+                let start = i as u64 * chunk;
+                if start >= total {
+                    break;
                 }
+                segments.push((start, (start + chunk).min(total) - 1));
             }
-            match first_err {
-                Some(e) => Err(e),
-                None => Ok(()),
-            }
+            download_ranges(
+                app,
+                &state.http,
+                &active_url,
+                &part_path,
+                total,
+                segments,
+                downloaded.clone(),
+                Arc::clone(job),
+            )
+            .await
+        } else if range_supported {
+            download_ranges(
+                app,
+                &state.http,
+                &active_url,
+                &part_path,
+                total,
+                vec![(0, total - 1)],
+                downloaded.clone(),
+                Arc::clone(job),
+            )
+            .await
+        } else {
+            download_plain(
+                app,
+                &state.http,
+                &active_url,
+                &part_path,
+                total,
+                downloaded.clone(),
+                Arc::clone(job),
+            )
+            .await
         };
-        tokio::pin!(all);
-        let mut last_done = 0u64;
-        let mut last_tick = Instant::now();
-        loop {
-            tokio::select! {
-                res = &mut all => {
-                    res?;
-                    break;
+
+        match attempt {
+            Ok(()) => break Ok(()),
+            Err(RangeError::Cancelled) => break Err(JobError::Cancelled),
+            Err(RangeError::RangeIgnored) => {
+                recoveries += 1;
+                if recoveries > MAX_JOB_RECOVERIES {
+                    break Err(JobError::Message("The download host kept ignoring byte-range requests.".to_string()));
                 }
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                    let done = downloaded.load(Ordering::Relaxed);
-                    let dt = last_tick.elapsed().as_secs_f64().max(0.001);
-                    let speed = (done.saturating_sub(last_done)) as f64 / dt;
-                    last_done = done;
-                    last_tick = Instant::now();
-                    job.bytes_done.store(done, Ordering::Relaxed);
-                    let paused = job.paused.load(Ordering::Relaxed);
-                    let pct = (done as f64 / total as f64 * 100.0).min(100.0);
-                    emit(app, job, "downloading", done, total, if paused { 0.0 } else { speed }, pct, paused, None);
+                range_supported = false;
+                force_single = true;
+                emit(
+                    app,
+                    job,
+                    "retrying",
+                    0,
+                    total,
+                    0.0,
+                    0.0,
+                    false,
+                    Some("Download host doesn't support resuming — restarting as a single stream…".to_string()),
+                );
+                continue;
+            }
+            Err(RangeError::LinkExpired(code)) => {
+                recoveries += 1;
+                if reauth_used >= 2 || recoveries > MAX_JOB_RECOVERIES {
+                    break Err(JobError::Message(format!("AnkerGames's download link expired (HTTP {code}). Please try again.")));
+                }
+                reauth_used += 1;
+                // A fresh authorisation replaces the expired/one-use link. On the second expiry
+                // drop to a single connection so one-time links are consumed by one request.
+                if reauth_used >= 2 {
+                    force_single = true;
+                    active_connections = 1;
+                }
+                emit(app, job, "authorizing", 0, 0, 0.0, 0.0, false, Some("Download link expired — requesting a fresh link…".to_string()));
+                match api::authorize_download(state, file_id).await {
+                    Ok(fresh) => {
+                        if let Some(fresh_url) = fresh.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+                            active_url = fresh_url.to_string();
+                        } else {
+                            break Err(JobError::Message("AnkerGames didn't return a fresh download link.".to_string()));
+                        }
+                        if let Some(c) = fresh.pointer("/transfer/connections").and_then(Value::as_u64) {
+                            let c = c.clamp(1, 8) as usize;
+                            active_connections = if force_single { 1 } else { active_connections.min(c) };
+                        }
+                        continue;
+                    }
+                    Err(e) => break Err(JobError::Message(e)),
                 }
             }
-        }
-    } else {
-        let job_c = Arc::clone(job);
-        let dl = downloaded.clone();
-        let part_c = part_path.clone();
-        let download = download_stream(&state.http, &url, &part_c, dl, job_c);
-        tokio::pin!(download);
-        let mut last_done = 0u64;
-        let mut last_tick = Instant::now();
-        loop {
-            tokio::select! {
-                res = &mut download => {
-                    res?;
-                    break;
+            Err(RangeError::Transient(msg)) => {
+                recoveries += 1;
+                if recoveries > MAX_JOB_RECOVERIES {
+                    break Err(JobError::Message(msg));
                 }
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {
-                    let done = downloaded.load(Ordering::Relaxed);
-                    let dt = last_tick.elapsed().as_secs_f64().max(0.001);
-                    let speed = (done.saturating_sub(last_done)) as f64 / dt;
-                    last_done = done;
-                    last_tick = Instant::now();
-                    job.bytes_done.store(done, Ordering::Relaxed);
-                    let paused = job.paused.load(Ordering::Relaxed);
-                    let pct = (done as f64 / total as f64 * 100.0).min(100.0);
-                    emit(app, job, "downloading", done, total, if paused { 0.0 } else { speed }, pct, paused, None);
+                if !force_single && active_connections > 1 {
+                    // Parallel range requests can trigger 503/429 on hosts with a low concurrency
+                    // allowance. Back off to one connection and resume from the start.
+                    force_single = true;
+                    active_connections = 1;
+                    emit(
+                        app,
+                        job,
+                        "retrying",
+                        0,
+                        total,
+                        0.0,
+                        0.0,
+                        false,
+                        Some("Download host is busy — retrying with a single connection…".to_string()),
+                    );
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
                 }
+                if reauth_used < 2 {
+                    // A fresh link may be routed to a healthy host; try that before giving up.
+                    reauth_used += 1;
+                    emit(
+                        app,
+                        job,
+                        "authorizing",
+                        0,
+                        0,
+                        0.0,
+                        0.0,
+                        false,
+                        Some("Download host is busy — requesting a fresh download link…".to_string()),
+                    );
+                    if let Ok(fresh) = api::authorize_download(state, file_id).await {
+                        if let Some(fresh_url) = fresh.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()) {
+                            active_url = fresh_url.to_string();
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            continue;
+                        }
+                    }
+                }
+                break Err(JobError::Message(msg));
             }
+            Err(RangeError::Fatal(msg)) => break Err(JobError::Message(msg)),
         }
-    }
+    };
+    *job.retry_hint.lock().unwrap() = None;
+    download_result?;
 
     if job.cancelled.load(Ordering::Relaxed) {
         return Err(JobError::Cancelled);
@@ -420,6 +662,71 @@ async fn run_job(app: &AppHandle, state: &AppState, job: &Arc<DownloadJob>) -> R
     Ok(())
 }
 
+/// Runs one or more inclusive byte-range segments in parallel while emitting progress from a
+/// single coordinator. Any worker that fails after its own retries aborts the rest and returns
+/// the error so the job can fall back (single connection, fresh link, or plain stream).
+async fn download_ranges(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    total: u64,
+    segments: Vec<(u64, u64)>,
+    downloaded: Arc<AtomicU64>,
+    job: Arc<DownloadJob>,
+) -> Result<(), RangeError> {
+    let mut set = tokio::task::JoinSet::new();
+    for (start, end) in segments {
+        let client = client.clone();
+        let url = url.to_string();
+        let part = part.to_path_buf();
+        let dl = downloaded.clone();
+        let job_c = job.clone();
+        set.spawn(async move { download_range(&client, &url, &part, start, end, dl, job_c).await });
+    }
+
+    let mut last_done = 0u64;
+    let mut last_tick = Instant::now();
+    loop {
+        tokio::select! {
+            joined = set.join_next() => {
+                match joined {
+                    None => return Ok(()),
+                    Some(Ok(Ok(()))) => continue,
+                    Some(Ok(Err(err))) => {
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        return Err(err);
+                    }
+                    Some(Err(e)) if e.is_cancelled() => continue,
+                    Some(Err(e)) => {
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        return Err(RangeError::Fatal(format!("Download task failed: {e}")));
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                if job.cancelled.load(Ordering::Relaxed) {
+                    set.abort_all();
+                    while set.join_next().await.is_some() {}
+                    return Err(RangeError::Cancelled);
+                }
+                let done = downloaded.load(Ordering::Relaxed);
+                let dt = last_tick.elapsed().as_secs_f64().max(0.001);
+                let speed = (done.saturating_sub(last_done)) as f64 / dt;
+                last_done = done;
+                last_tick = Instant::now();
+                job.bytes_done.store(done, Ordering::Relaxed);
+                emit_progress(app, &job, &downloaded, total, speed);
+            }
+        }
+    }
+}
+
+/// Downloads one inclusive byte range of the archive. Transient failures (503/429/5xx, dropped
+/// connections, stalled reads, short responses) are retried with exponential backoff and resume
+/// from the last byte written, so a busy download host no longer kills the whole install.
 async fn download_range(
     client: &reqwest::Client,
     url: &str,
@@ -428,76 +735,319 @@ async fn download_range(
     end: u64,
     downloaded: Arc<AtomicU64>,
     job: Arc<DownloadJob>,
-) -> Result<(), String> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(part)
-        .await
-        .map_err(|e| format!("Could not open the download file: {e}"))?;
-    file.seek(std::io::SeekFrom::Start(start)).await.map_err(|e| format!("Could not seek download file: {e}"))?;
-    let resp = client
-        .get(url)
-        .header("Range", format!("bytes={start}-{end}"))
-        .header("User-Agent", UA)
-        .send()
-        .await
-        .map_err(|e| format!("Download connection failed: {e}"))?;
-    if resp.status().as_u16() != 206 {
-        return Err(format!("Download host returned HTTP {} for a range request.", resp.status().as_u16()));
-    }
-    let mut stream = resp.bytes_stream();
-    while let Some(item) = stream.next().await {
-        loop {
-            if job.cancelled.load(Ordering::Relaxed) {
-                return Err("__cancelled__".to_string());
+) -> Result<(), RangeError> {
+    let mut pos = start;
+    let mut failures: u32 = 0;
+    loop {
+        wait_while_paused(&job).await?;
+        let resp = match client
+            .get(url)
+            .header("Range", format!("bytes={pos}-{end}"))
+            .header("User-Agent", UA)
+            .header("Accept-Encoding", "identity")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                failures += 1;
+                let detail = format!("Download connection failed: {e}");
+                if failures >= MAX_TRANSIENT_ATTEMPTS {
+                    return Err(RangeError::Transient(format!(
+                        "The download host kept dropping the connection ({detail} — gave up after {failures} attempts)."
+                    )));
+                }
+                let delay = retry_delay(failures, None);
+                let msg = format!(
+                    "Download connection dropped — retrying in {}s (attempt {}/{})…",
+                    delay.as_secs().max(1),
+                    failures + 1,
+                    MAX_TRANSIENT_ATTEMPTS
+                );
+                set_retry_hint(&job, msg, delay);
+                wait_retry(&job, delay).await?;
+                continue;
             }
-            if job.paused.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-            } else {
-                break;
+        };
+        let status = resp.status().as_u16();
+        if status == 206 {
+            if let Some(cr) = resp.headers().get("content-range").and_then(|h| h.to_str().ok()) {
+                if let Some(rstart) = content_range_start(cr) {
+                    if rstart != pos {
+                        // Host answered with a different range than requested; restart cleanly.
+                        return Err(RangeError::RangeIgnored);
+                    }
+                }
             }
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open(part)
+                .await
+                .map_err(|e| RangeError::Fatal(format!("Could not open the download file: {e}")))?;
+            file.seek(std::io::SeekFrom::Start(pos))
+                .await
+                .map_err(|e| RangeError::Fatal(format!("Could not seek download file: {e}")))?;
+            let mut stream = resp.bytes_stream();
+            let mut failure: Option<String> = None;
+            while pos <= end {
+                let item = tokio::select! {
+                    item = stream.next() => item,
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                        if job.cancelled.load(Ordering::Relaxed) {
+                            return Err(RangeError::Cancelled);
+                        }
+                        continue;
+                    }
+                };
+                match item {
+                    Some(Ok(bytes)) => {
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                        wait_while_paused(&job).await?;
+                        let remaining = end - pos + 1;
+                        let take = (bytes.len() as u64).min(remaining) as usize;
+                        if take > 0 {
+                            file.write_all(&bytes[..take])
+                                .await
+                                .map_err(|e| RangeError::Fatal(format!("Could not write the download: {e}")))?;
+                            pos += take as u64;
+                            downloaded.fetch_add(take as u64, Ordering::Relaxed);
+                            failures = 0;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        failure = Some(format!("Download connection failed: {e}"));
+                        break;
+                    }
+                    None => {
+                        if pos <= end {
+                            failure = Some("The download connection closed early".to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+            if let Some(detail) = failure {
+                failures += 1;
+                if failures >= MAX_TRANSIENT_ATTEMPTS {
+                    return Err(RangeError::Transient(format!(
+                        "The download host kept failing mid-transfer ({detail} — gave up after {failures} attempts)."
+                    )));
+                }
+                let delay = retry_delay(failures, None);
+                let msg = format!(
+                    "Download connection dropped at {} MB — retrying in {}s (attempt {}/{})…",
+                    pos / 1_000_000,
+                    delay.as_secs().max(1),
+                    failures + 1,
+                    MAX_TRANSIENT_ATTEMPTS
+                );
+                set_retry_hint(&job, msg, delay);
+                wait_retry(&job, delay).await?;
+                continue;
+            }
+            if pos > end {
+                return Ok(());
+            }
+            continue;
         }
-        let bytes = item.map_err(|e| format!("Download connection failed: {e}"))?;
-        file.write_all(&bytes).await.map_err(|e| format!("Could not write the download: {e}"))?;
-        downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if status == 200 {
+            // Range was ignored: the body would be the whole file from byte 0.
+            return Err(RangeError::RangeIgnored);
+        }
+        if is_expired_status(status) {
+            return Err(RangeError::LinkExpired(status));
+        }
+        if is_transient_status(status) {
+            failures += 1;
+            let retry_after = parse_retry_after(&resp);
+            if failures >= MAX_TRANSIENT_ATTEMPTS {
+                return Err(RangeError::Transient(format!(
+                    "Download host returned HTTP {status} for a range request (gave up after {failures} attempts)."
+                )));
+            }
+            let delay = retry_delay(failures, retry_after);
+            let msg = format!(
+                "Download host was busy (HTTP {status}) — retrying in {}s (attempt {}/{})…",
+                delay.as_secs().max(1),
+                failures + 1,
+                MAX_TRANSIENT_ATTEMPTS
+            );
+            drop(resp);
+            set_retry_hint(&job, msg, delay);
+            wait_retry(&job, delay).await?;
+            continue;
+        }
+        return Err(RangeError::Fatal(format!("Download host returned HTTP {status} for a range request.")));
     }
-    Ok(())
 }
 
-async fn download_stream(
+/// Plain single-stream download for hosts that don't support byte ranges. A dropped connection
+/// restarts from byte 0, retrying transient host errors with backoff.
+async fn download_plain(
+    app: &AppHandle,
     client: &reqwest::Client,
     url: &str,
     part: &Path,
+    total: u64,
     downloaded: Arc<AtomicU64>,
     job: Arc<DownloadJob>,
-) -> Result<(), String> {
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(part)
-        .await
-        .map_err(|e| format!("Could not open the download file: {e}"))?;
-    let resp = client.get(url).header("User-Agent", UA).send().await.map_err(|e| format!("Download connection failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Download host returned HTTP {}.", resp.status().as_u16()));
-    }
-    let mut stream = resp.bytes_stream();
-    while let Some(item) = stream.next().await {
-        loop {
-            if job.cancelled.load(Ordering::Relaxed) {
-                return Err("__cancelled__".to_string());
+) -> Result<(), RangeError> {
+    let mut failures: u32 = 0;
+    loop {
+        wait_while_paused(&job).await?;
+        downloaded.store(0, Ordering::Relaxed);
+        job.bytes_done.store(0, Ordering::Relaxed);
+
+        let resp = match client
+            .get(url)
+            .header("User-Agent", UA)
+            .header("Accept-Encoding", "identity")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                failures += 1;
+                let detail = format!("Download connection failed: {e}");
+                if failures >= MAX_TRANSIENT_ATTEMPTS {
+                    return Err(RangeError::Transient(format!(
+                        "The download host kept dropping the connection ({detail} — gave up after {failures} attempts)."
+                    )));
+                }
+                let delay = retry_delay(failures, None);
+                let msg = format!(
+                    "Download connection dropped — retrying in {}s (attempt {}/{})…",
+                    delay.as_secs().max(1),
+                    failures + 1,
+                    MAX_TRANSIENT_ATTEMPTS
+                );
+                set_retry_hint(&job, msg, delay);
+                wait_retry(&job, delay).await?;
+                continue;
             }
-            if job.paused.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-            } else {
-                break;
+        };
+        let status = resp.status().as_u16();
+        if is_expired_status(status) {
+            return Err(RangeError::LinkExpired(status));
+        }
+        if is_transient_status(status) {
+            failures += 1;
+            let retry_after = parse_retry_after(&resp);
+            if failures >= MAX_TRANSIENT_ATTEMPTS {
+                return Err(RangeError::Transient(format!(
+                    "Download host returned HTTP {status} (gave up after {failures} attempts)."
+                )));
+            }
+            let delay = retry_delay(failures, retry_after);
+            let msg = format!(
+                "Download host was busy (HTTP {status}) — retrying in {}s (attempt {}/{})…",
+                delay.as_secs().max(1),
+                failures + 1,
+                MAX_TRANSIENT_ATTEMPTS
+            );
+            drop(resp);
+            set_retry_hint(&job, msg, delay);
+            wait_retry(&job, delay).await?;
+            continue;
+        }
+        if status != 200 && status != 206 {
+            return Err(RangeError::Fatal(format!("Download host returned HTTP {status}.")));
+        }
+
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(part)
+            .await
+            .map_err(|e| RangeError::Fatal(format!("Could not open the download file: {e}")))?;
+        let mut stream = resp.bytes_stream();
+        let mut pos: u64 = 0;
+        let mut failure: Option<String> = None;
+        let mut last_emit = Instant::now();
+        let mut last_done = 0u64;
+        let mut last_tick = Instant::now();
+        loop {
+            let item = tokio::select! {
+                item = stream.next() => item,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if job.cancelled.load(Ordering::Relaxed) {
+                        return Err(RangeError::Cancelled);
+                    }
+                    if last_emit.elapsed().as_millis() >= 200 {
+                        let done = downloaded.load(Ordering::Relaxed);
+                        let dt = last_tick.elapsed().as_secs_f64().max(0.001);
+                        let speed = (done.saturating_sub(last_done)) as f64 / dt;
+                        last_done = done;
+                        last_tick = Instant::now();
+                        last_emit = Instant::now();
+                        job.bytes_done.store(done, Ordering::Relaxed);
+                        emit_progress(app, &job, &downloaded, total, speed);
+                    }
+                    continue;
+                }
+            };
+            match item {
+                Some(Ok(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    wait_while_paused(&job).await?;
+                    file.write_all(&bytes)
+                        .await
+                        .map_err(|e| RangeError::Fatal(format!("Could not write the download: {e}")))?;
+                    pos += bytes.len() as u64;
+                    downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    if last_emit.elapsed().as_millis() >= 200 {
+                        let done = downloaded.load(Ordering::Relaxed);
+                        let dt = last_tick.elapsed().as_secs_f64().max(0.001);
+                        let speed = (done.saturating_sub(last_done)) as f64 / dt;
+                        last_done = done;
+                        last_tick = Instant::now();
+                        last_emit = Instant::now();
+                        job.bytes_done.store(done, Ordering::Relaxed);
+                        emit_progress(app, &job, &downloaded, total, speed);
+                    }
+                    if job.cancelled.load(Ordering::Relaxed) {
+                        return Err(RangeError::Cancelled);
+                    }
+                }
+                Some(Err(e)) => {
+                    failure = Some(format!("Download connection failed: {e}"));
+                    break;
+                }
+                None => {
+                    if total > 0 && pos < total {
+                        failure = Some(format!("The download ended early after {pos} of {total} bytes"));
+                    }
+                    break;
+                }
             }
         }
-        let bytes = item.map_err(|e| format!("Download connection failed: {e}"))?;
-        file.write_all(&bytes).await.map_err(|e| format!("Could not write the download: {e}"))?;
-        downloaded.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if let Some(detail) = failure {
+            failures += 1;
+            if failures >= MAX_TRANSIENT_ATTEMPTS {
+                return Err(RangeError::Transient(format!(
+                    "The download host kept failing mid-transfer ({detail} — gave up after {failures} attempts)."
+                )));
+            }
+            let delay = retry_delay(failures, None);
+            let msg = format!(
+                "Download stream interrupted — restarting in {}s (attempt {}/{})…",
+                delay.as_secs().max(1),
+                failures + 1,
+                MAX_TRANSIENT_ATTEMPTS
+            );
+            set_retry_hint(&job, msg, delay);
+            wait_retry(&job, delay).await?;
+            continue;
+        }
+        if pos >= total || total == 0 {
+            return Ok(());
+        }
     }
-    Ok(())
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
